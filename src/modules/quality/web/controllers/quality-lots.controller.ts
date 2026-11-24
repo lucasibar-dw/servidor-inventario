@@ -1,9 +1,13 @@
-import { BadRequestException, Body, Controller, Get, Param, Patch, Post, Query, Request, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Request, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
 import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
 import { Sectors } from '../../../../infrastructure/auth/decorators/sectors.decorator';
-import { BatchQualityStatus } from '../../../warehouse/infrastructure/persistence/entities/batch.entity';
+import {
+    BatchInspectionStatus,
+    BatchQualityCheckItem,
+    BatchQualityStatus,
+} from '../../../warehouse/infrastructure/persistence/entities/batch.entity';
 import { QualityLotsService } from '../../application/services/quality-lots.service';
 
 @Controller('quality/lots')
@@ -34,17 +38,78 @@ export class QualityLotsController {
         return this.service.releaseAll(request.user?.username ?? request.user?.id ?? 'Usuario');
     }
 
+    @Get('localized/filters')
+    getLocalizedFilters(
+        @Request() request: any,
+        @Query('categoryId') categoryId?: string,
+        @Query('supplierId') supplierId?: string,
+        @Query('depositoId') depositoId?: string,
+    ) {
+        return this.service.getLocalizedFilters({ categoryId, supplierId, depositoId }, request.user);
+    }
+
+    @Get('templates')
+    getTemplates(@Query('categoryId') categoryId?: string) {
+        return this.service.getTemplates(categoryId);
+    }
+
+    @Post('templates')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('CALIDAD')
+    createTemplate(@Body() body: { categoryId: string; nombre: string; descripcion?: string | null; orden?: number }) {
+        return this.service.createTemplate(body);
+    }
+
+    @Patch('templates/:id')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('CALIDAD')
+    updateTemplate(
+        @Param('id') id: string,
+        @Body() body: { nombre?: string; descripcion?: string | null; orden?: number; activo?: boolean },
+    ) {
+        return this.service.updateTemplate(id, body);
+    }
+
+    @Delete('templates/:id')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('CALIDAD')
+    deleteTemplate(@Param('id') id: string) {
+        return this.service.deleteTemplate(id);
+    }
+
     @Get()
     findAll(
         @Request() request: any,
         @Query('page') page?: string,
         @Query('pageSize') pageSize?: string,
         @Query('status') status?: BatchQualityStatus,
+        @Query('inspectionStatus') inspectionStatus?: BatchInspectionStatus,
         @Query('q') q?: string,
         @Query('depositoId') depositoId?: string,
+        @Query('categoryId') categoryId?: string,
+        @Query('supplierId') supplierId?: string,
+        @Query('itemId') itemId?: string,
     ) {
-        if (status && !Object.values(BatchQualityStatus).includes(status)) throw new BadRequestException('Estado de Calidad inválido.');
-        return this.service.findAll({ page: Number(page), pageSize: Number(pageSize), status, q, depositoId }, request.user);
+        if (status && !Object.values(BatchQualityStatus).includes(status)) {
+            throw new BadRequestException('Estado de Calidad inválido.');
+        }
+        if (inspectionStatus && !Object.values(BatchInspectionStatus).includes(inspectionStatus)) {
+            throw new BadRequestException('Estado de inspección inválido.');
+        }
+        return this.service.findAll(
+            {
+                page: Number(page),
+                pageSize: Number(pageSize),
+                status,
+                inspectionStatus,
+                q,
+                depositoId,
+                categoryId,
+                supplierId,
+                itemId,
+            },
+            request.user,
+        );
     }
 
     @Patch(':id/release')
@@ -52,5 +117,22 @@ export class QualityLotsController {
     @Sectors('CALIDAD')
     release(@Param('id') id: string, @Body() body: { notes?: string | null }, @Request() request: any) {
         return this.service.release(id, request.user?.username ?? request.user?.id ?? 'Usuario', body.notes);
+    }
+
+    @Patch(':id/inspect')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('CALIDAD')
+    inspect(
+        @Param('id') id: string,
+        @Body()
+        body: {
+            inspectionStatus: BatchInspectionStatus;
+            checks?: BatchQualityCheckItem[];
+            notes?: string | null;
+            blockStock?: boolean;
+        },
+        @Request() request: any,
+    ) {
+        return this.service.inspect(id, request.user?.username ?? request.user?.id ?? 'Usuario', body);
     }
 }

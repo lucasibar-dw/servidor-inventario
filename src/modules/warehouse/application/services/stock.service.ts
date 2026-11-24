@@ -5,7 +5,7 @@ import * as XLSX from 'xlsx';
 import { StockBalanceEntity } from '../../infrastructure/persistence/entities/stock-balance.entity';
 import { ItemEntity, RotacionType } from 'src/modules/config/infrastructure/persistence/entities/item.entity';
 import { PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
-import { BatchEntity, BatchQualityStatus } from '../../infrastructure/persistence/entities/batch.entity';
+import { BatchEntity, BatchInspectionStatus, BatchQualityStatus } from '../../infrastructure/persistence/entities/batch.entity';
 import { MovimientosService } from './movimientos.service';
 import { TipoMovimiento } from '../../infrastructure/persistence/entities/movimiento.entity';
 import { DocumentoEntity, TipoDocumento, DocumentoStatus } from '../../infrastructure/persistence/entities/documento.entity';
@@ -429,8 +429,9 @@ export class StockService {
                     productionDate: null,
                     expirationDate: null,
                     qualityStatus: isQuarantine ? BatchQualityStatus.QUARANTINE : BatchQualityStatus.RELEASED,
-                    qualityTestedAt: isQuarantine ? null : new Date(),
-                    qualityTestedBy: isQuarantine ? null : 'Adición rápida (Cuarentena inactiva)',
+                    inspectionStatus: BatchInspectionStatus.SIN_TESTEAR,
+                    qualityTestedAt: null,
+                    qualityTestedBy: null,
                 });
                 await manager.save(batch);
             }
@@ -577,6 +578,8 @@ export class StockService {
                     expirationDate: currentBatch.expirationDate,
                     productionDate: currentBatch.productionDate,
                     qualityStatus: currentBatch.qualityStatus,
+                    inspectionStatus: currentBatch.inspectionStatus,
+                    qualityChecks: currentBatch.qualityChecks,
                     qualityTestedAt: currentBatch.qualityTestedAt,
                     qualityTestedBy: currentBatch.qualityTestedBy,
                     qualityNotes: currentBatch.qualityNotes,

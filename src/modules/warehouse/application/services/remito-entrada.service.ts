@@ -4,7 +4,7 @@ import { Repository, DataSource, EntityManager } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { DocumentoEntity, TipoDocumento, DocumentoStatus } from '../../infrastructure/persistence/entities/documento.entity';
 import { MovimientoEntity, TipoMovimiento, MovimientoStatus } from '../../infrastructure/persistence/entities/movimiento.entity';
-import { BatchEntity, BatchQualityStatus } from '../../infrastructure/persistence/entities/batch.entity';
+import { BatchEntity, BatchInspectionStatus, BatchQualityStatus } from '../../infrastructure/persistence/entities/batch.entity';
 import { PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
 import { ItemsService } from '../../../config/application/services/items.service';
 import { PartnersService } from '../../../config/application/services/partners.service';
@@ -171,8 +171,9 @@ export class RemitoEntradaService {
                         expirationDate: line.expirationDate ? new Date(line.expirationDate) as any : null,
                         productionDate: line.productionDate ? new Date(line.productionDate) as any : null,
                         qualityStatus: isQuarantine ? BatchQualityStatus.QUARANTINE : BatchQualityStatus.RELEASED,
-                        qualityTestedAt: isQuarantine ? null : new Date(),
-                        qualityTestedBy: isQuarantine ? null : 'Ingreso directo (Cuarentena inactiva)',
+                        inspectionStatus: BatchInspectionStatus.SIN_TESTEAR,
+                        qualityTestedAt: null,
+                        qualityTestedBy: null,
                     });
                     batch = await manager.save(BatchEntity, batch);
                 }

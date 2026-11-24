@@ -5,6 +5,27 @@ import { PartnerEntity } from '../../../../config/infrastructure/persistence/ent
 export enum BatchQualityStatus {
     QUARANTINE = 'QUARANTINE',
     RELEASED = 'RELEASED',
+    REJECTED = 'REJECTED',
+}
+
+export enum BatchInspectionStatus {
+    SIN_TESTEAR = 'SIN_TESTEAR',
+    EN_PROCESO = 'EN_PROCESO',
+    APROBADO = 'APROBADO',
+    OBSERVADO = 'OBSERVADO',
+    RECHAZADO = 'RECHAZADO',
+    IGNORADO = 'IGNORADO',
+}
+
+export type QualityCheckResultStatus = 'PENDIENTE' | 'OK' | 'FALLO' | 'NA';
+
+export interface BatchQualityCheckItem {
+    templateId: string;
+    name: string;
+    status: QualityCheckResultStatus;
+    notes?: string | null;
+    checkedAt?: string | null;
+    checkedBy?: string | null;
 }
 
 @Entity('batches')
@@ -57,4 +78,10 @@ export class BatchEntity {
 
     @Column({ type: 'text', nullable: true })
     qualityNotes: string | null;
+
+    @Column({ type: 'varchar', length: 30, default: BatchInspectionStatus.SIN_TESTEAR })
+    inspectionStatus: BatchInspectionStatus;
+
+    @Column({ type: 'jsonb', nullable: true })
+    qualityChecks: BatchQualityCheckItem[] | null;
 }

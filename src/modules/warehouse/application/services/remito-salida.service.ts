@@ -114,6 +114,10 @@ export class RemitoSalidaService {
                     warnings.push(`El lote ${bal.batch.lotNumber} está en cuarentena y todavía no puede salir.`);
                     continue;
                 }
+                if (bal?.batch?.qualityStatus === BatchQualityStatus.REJECTED) {
+                    warnings.push(`El lote ${bal.batch.lotNumber} fue rechazado por Calidad y no puede salir.`);
+                    continue;
+                }
                 
                 const available = bal ? Number(bal.qtyPrincipal) : 0;
                 const toDeduct = Math.min(remaining, available);
@@ -343,6 +347,9 @@ export class RemitoSalidaService {
             }
             if (balance.batch?.qualityStatus === BatchQualityStatus.QUARANTINE) {
                 throw new BadRequestException(`El lote ${balance.batch.lotNumber} está en cuarentena y todavía no puede salir.`);
+            }
+            if (balance.batch?.qualityStatus === BatchQualityStatus.REJECTED) {
+                throw new BadRequestException(`El lote ${balance.batch.lotNumber} fue rechazado por Calidad y no puede salir.`);
             }
 
             // Register the movement
