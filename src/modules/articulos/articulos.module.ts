@@ -14,11 +14,13 @@ import { MovimientosArticulosService } from './application/services/movimientos-
 import { BalanceStockArticulosService } from './application/services/balance-stock-articulos.service';
 import { EstructurasService } from './application/services/estructuras.service';
 import { ArticuloItemEquivalenciasService } from './application/services/articulo-item-equivalencias.service';
+import { CalibracionDatosService } from './application/services/calibracion-datos.service';
 import { ArticulosController } from './web/controllers/articulos.controller';
 import { MovimientosArticulosController } from './web/controllers/movimientos-articulos.controller';
 import { BalanceStockArticulosController } from './web/controllers/balance-stock-articulos.controller';
 import { EstructurasController } from './web/controllers/estructuras.controller';
 import { ArticuloItemEquivalenciasController } from './web/controllers/articulo-item-equivalencias.controller';
+import { CalibracionDatosController } from './web/controllers/calibracion-datos.controller';
 
 @Module({
     imports: [
@@ -34,6 +36,7 @@ import { ArticuloItemEquivalenciasController } from './web/controllers/articulo-
         ]),
     ],
     controllers: [
+        CalibracionDatosController,
         ArticulosController,
         MovimientosArticulosController,
         BalanceStockArticulosController,
@@ -46,6 +49,7 @@ import { ArticuloItemEquivalenciasController } from './web/controllers/articulo-
         BalanceStockArticulosService,
         EstructurasService,
         ArticuloItemEquivalenciasService,
+        CalibracionDatosService,
         MovimientoArticuloSubscriber,
     ],
     exports: [
@@ -54,6 +58,7 @@ import { ArticuloItemEquivalenciasController } from './web/controllers/articulo-
         BalanceStockArticulosService,
         EstructurasService,
         ArticuloItemEquivalenciasService,
+        CalibracionDatosService,
         MovimientoArticuloSubscriber,
     ],
 })
