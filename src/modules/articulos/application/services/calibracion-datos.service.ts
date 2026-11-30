@@ -711,6 +711,329 @@ export class CalibracionDatosService {
     }
 
     /**
+     * Versión liviana (ideal para Render / instancias con poca RAM):
+     * recibe los pares (ARTICULO, MAQUINA) ya agregados desde el navegador (~300 KB en vez de 32 MB).
+     */
+    async previsualizarResumenCsv(payload: {
+        filasTejeduria: number;
+        filasConTiempoValido: number;
+        grupos: Array<{
+            a: string; // ARTICULO del CSV
+            m: number; // MAQUINA (1..190)
+            med: number; // mediana tiempo TEJ
+            std: number | null; // mediana TIEMPO teórico
+            min: number;
+            max: number;
+            n: number; // muestras (turnos)
+            ef: number | null; // eficiencia promedio %
+            da: boolean; // alimentación doble
+            tri: boolean; // tricolor
+        }>;
+    }) {
+        const grupos = payload?.grupos || [];
+        if (grupos.length === 0) {
+            throw new BadRequestException('No se recibieron registros válidos de Tejeduría desde el CSV.');
+        }
+
+        // 1. Cargar mapa de las 190 máquinas de Der Will (Rocotex no se toca)
+        const derWillMachines: Array<{
+            number: number;
+            machineTypeId: string;
+            machineTypeName: string;
+        }> = await this.dataSource.query(`
+            SELECT
+                m.number::int AS number,
+                mt.id AS "machineTypeId",
+                mt.name AS "machineTypeName"
+            FROM machines m
+            JOIN plants p ON p.id = m."plantId"
+            JOIN machine_types mt ON mt.id = m."typeId"
+            WHERE mt.category = 'TEJEDURIA'
+              AND LOWER(p.name) LIKE '%der will%'
+              AND mt.marca IS NOT NULL
+        `);
+
+        const machineToType = new Map<number, { id: string; name: string }>();
+        for (const m of derWillMachines) {
+            machineToType.set(m.number, { id: m.machineTypeId, name: m.machineTypeName });
+        }
+
+        // 2. Cargar artículos TEJIDO activos y armar índices de matcheo
+        const articulosTejido: Array<{
+            id: string;
+            codigo: string;
+            descripcion: string;
+            codigoSusi: string | null;
+            modelo: string | null;
+            talle: string | null;
+            variante: string | null;
+        }> = await this.dataSource.query(`
+            SELECT id, codigo, descripcion, "codigoSusi", modelo, talle, variante
+            FROM articulos
+            WHERE activo = true AND etapa = 'TEJIDO'
+        `);
+
+        const bySusiNorm = new Map<string, typeof articulosTejido>();
+        const bySusiCompact = new Map<string, typeof articulosTejido>();
+        const byModeloTalle = new Map<string, typeof articulosTejido>();
+
+        const pushMap = (
+            map: Map<string, typeof articulosTejido>,
+            key: string,
+            art: (typeof articulosTejido)[0],
+        ) => {
+            if (!key) return;
+            const list = map.get(key) || [];
+            if (!list.some((x) => x.id === art.id)) list.push(art);
+            map.set(key, list);
+        };
+
+        for (const art of articulosTejido) {
+            if (art.codigoSusi) {
+                pushMap(bySusiNorm, normalizeCodeKey(art.codigoSusi), art);
+                pushMap(bySusiCompact, normalizeCompactKey(art.codigoSusi), art);
+            }
+            const mod = (art.modelo || '').trim();
+            const tal = (art.talle || '').trim();
+            if (mod && tal) {
+                pushMap(byModeloTalle, normalizeCodeKey(`${mod} ${tal}`), art);
+                pushMap(byModeloTalle, normalizeCompactKey(`${mod}${tal}`), art);
+            }
+            const parts = art.codigo.split('_').filter(Boolean);
+            if (parts.length >= 2) {
+                pushMap(byModeloTalle, normalizeCodeKey(`${parts[0]} ${parts[1]}`), art);
+                pushMap(byModeloTalle, normalizeCompactKey(`${parts[0]}${parts[1]}`), art);
+            }
+        }
+
+        // 3. Cargar asignaciones actuales en articulo_machine_types
+        const amtRows: Array<{
+            articuloId: string;
+            machineTypeId: string;
+            cycleTimeSeconds: string | null;
+            status: string;
+            timeSource: string;
+        }> = await this.dataSource.query(`
+            SELECT "articuloId", "machineTypeId", "cycleTimeSeconds", status, "timeSource"
+            FROM articulo_machine_types
+        `);
+
+        const currentAmtMap = new Map<string, { seg: number | null; status: string; source: string }>();
+        for (const r of amtRows) {
+            currentAmtMap.set(`${r.articuloId}__${r.machineTypeId}`, {
+                seg: r.cycleTimeSeconds !== null ? Number(r.cycleTimeSeconds) : null,
+                status: r.status,
+                source: r.timeSource,
+            });
+        }
+
+        // 4. Re-agrupar por (articuloId, machineTypeId) ponderando por cantidad de muestras (n)
+        type Bucket = {
+            articulo: (typeof articulosTejido)[0];
+            machineTypeId: string;
+            machineTypeName: string;
+            weightedTejSum: number;
+            totalMuestras: number;
+            weightedStdSum: number;
+            stdMuestras: number;
+            weightedEfSum: number;
+            efMuestras: number;
+            minSeg: number;
+            maxSeg: number;
+            alimDoble: boolean;
+            tricolor: boolean;
+            maquinas: Set<number>;
+        };
+
+        const buckets = new Map<string, Bucket>();
+        const susiSugerenciasMap = new Map<
+            string,
+            { articulo: (typeof articulosTejido)[0]; codigoSusi: string; count: number }
+        >();
+        const unmatchedCounts = new Map<
+            string,
+            { count: number; tiposMaq: Set<string>; weightedSum: number }
+        >();
+        const matchedArticlesSet = new Set<string>();
+
+        for (const g of grupos) {
+            const artRaw = (g.a || '').trim();
+            if (!artRaw) continue;
+            const mtInfo = machineToType.get(Number(g.m));
+            if (!mtInfo) continue;
+
+            const n = Math.max(1, Number(g.n) || 1);
+            const med = Number(g.med);
+            if (!Number.isFinite(med) || med <= 10 || med > 1200) continue;
+
+            const normKey = normalizeCodeKey(artRaw);
+            const compactKey = normalizeCompactKey(artRaw);
+
+            let matchedList = bySusiNorm.get(normKey) || bySusiCompact.get(compactKey);
+            let matchedByFallback = false;
+
+            if (!matchedList || matchedList.length === 0) {
+                matchedList = byModeloTalle.get(normKey) || byModeloTalle.get(compactKey);
+                matchedByFallback = true;
+            }
+
+            if (!matchedList || matchedList.length === 0) {
+                const u = unmatchedCounts.get(artRaw) || {
+                    count: 0,
+                    tiposMaq: new Set<string>(),
+                    weightedSum: 0,
+                };
+                u.count += n;
+                u.weightedSum += med * n;
+                u.tiposMaq.add(mtInfo.name);
+                unmatchedCounts.set(artRaw, u);
+                continue;
+            }
+
+            for (const art of matchedList) {
+                matchedArticlesSet.add(art.id);
+
+                if (matchedByFallback && (!art.codigoSusi || !art.codigoSusi.trim())) {
+                    const prev = susiSugerenciasMap.get(art.id);
+                    if (!prev) {
+                        susiSugerenciasMap.set(art.id, { articulo: art, codigoSusi: artRaw, count: n });
+                    } else {
+                        prev.count += n;
+                    }
+                }
+
+                const bKey = `${art.id}__${mtInfo.id}`;
+                let bucket = buckets.get(bKey);
+                if (!bucket) {
+                    bucket = {
+                        articulo: art,
+                        machineTypeId: mtInfo.id,
+                        machineTypeName: mtInfo.name,
+                        weightedTejSum: 0,
+                        totalMuestras: 0,
+                        weightedStdSum: 0,
+                        stdMuestras: 0,
+                        weightedEfSum: 0,
+                        efMuestras: 0,
+                        minSeg: g.min ?? med,
+                        maxSeg: g.max ?? med,
+                        alimDoble: false,
+                        tricolor: false,
+                        maquinas: new Set<number>(),
+                    };
+                    buckets.set(bKey, bucket);
+                }
+
+                bucket.weightedTejSum += med * n;
+                bucket.totalMuestras += n;
+                if (g.std !== null && Number.isFinite(Number(g.std))) {
+                    bucket.weightedStdSum += Number(g.std) * n;
+                    bucket.stdMuestras += n;
+                }
+                if (g.ef !== null && Number.isFinite(Number(g.ef))) {
+                    bucket.weightedEfSum += Number(g.ef) * n;
+                    bucket.efMuestras += n;
+                }
+                if (g.min < bucket.minSeg) bucket.minSeg = g.min;
+                if (g.max > bucket.maxSeg) bucket.maxSeg = g.max;
+                if (g.da) bucket.alimDoble = true;
+                if (g.tri) bucket.tricolor = true;
+                bucket.maquinas.add(Number(g.m));
+            }
+        }
+
+        const propuestasTiempos: CsvPropuestaTiempo[] = [];
+        let sumActual = 0;
+        let countActual = 0;
+        let sumNuevo = 0;
+
+        for (const [bKey, b] of buckets.entries()) {
+            const nuevoSeg = Math.round((b.weightedTejSum / b.totalMuestras) * 10) / 10;
+            const tiempoTeoricoCsv =
+                b.stdMuestras > 0 ? Math.round((b.weightedStdSum / b.stdMuestras) * 10) / 10 : null;
+            const eficienciaProm =
+                b.efMuestras > 0 ? Math.round((b.weightedEfSum / b.efMuestras) * 10) / 10 : null;
+
+            const current = currentAmtMap.get(bKey);
+            const actualSeg = current?.seg ?? null;
+            const deltaPct =
+                actualSeg && actualSeg > 0
+                    ? Math.round(((nuevoSeg - actualSeg) / actualSeg) * 1000) / 10
+                    : null;
+
+            if (actualSeg && actualSeg > 0) {
+                sumActual += actualSeg;
+                countActual++;
+            }
+            sumNuevo += nuevoSeg;
+
+            propuestasTiempos.push({
+                articuloId: b.articulo.id,
+                codigo: b.articulo.codigo,
+                descripcion: b.articulo.descripcion,
+                codigoSusi: b.articulo.codigoSusi,
+                machineTypeId: b.machineTypeId,
+                machineTypeName: b.machineTypeName,
+                actualSeg,
+                actualStatus: current?.status ?? null,
+                actualSource: current?.source ?? null,
+                nuevoSeg,
+                tiempoTeoricoCsv,
+                minSeg: b.minSeg,
+                maxSeg: b.maxSeg,
+                muestras: b.totalMuestras,
+                eficienciaProm,
+                alimentacionDoble: b.alimDoble,
+                tricolor: b.tricolor,
+                deltaPct,
+                esNuevoRegistro: !current,
+                maquinasEjemplo: Array.from(b.maquinas).sort((a, c) => a - c).slice(0, 6),
+            });
+        }
+
+        propuestasTiempos.sort((a, b) => b.muestras - a.muestras);
+
+        const propuestasSusi: CsvPropuestaSusi[] = Array.from(susiSugerenciasMap.values())
+            .map((s) => ({
+                articuloId: s.articulo.id,
+                codigo: s.articulo.codigo,
+                descripcion: s.articulo.descripcion,
+                codigoSusiSugerido: s.codigoSusi,
+                filasEnCsv: s.count,
+            }))
+            .sort((a, b) => b.filasEnCsv - a.filasEnCsv);
+
+        const noMatcheadosTop = Array.from(unmatchedCounts.entries())
+            .map(([codigoCsv, info]) => ({
+                codigoCsv,
+                filasEnCsv: info.count,
+                tiempoMedianaSeg: Math.round((info.weightedSum / info.count) * 10) / 10,
+                subtiposMaquina: Array.from(info.tiposMaq).slice(0, 3),
+            }))
+            .sort((a, b) => b.filasEnCsv - a.filasEnCsv)
+            .slice(0, 60);
+
+        return {
+            resumen: {
+                filasTejeduria: Number(payload.filasTejeduria) || 0,
+                filasConTiempoValido: Number(payload.filasConTiempoValido) || 0,
+                paresDetectados: propuestasTiempos.length,
+                articulosMatcheados: matchedArticlesSet.size,
+                codigosCsvSinMatch: unmatchedCounts.size,
+                susiNuevosSugeridos: propuestasSusi.length,
+                promedioActualSeg: countActual > 0 ? Math.round((sumActual / countActual) * 10) / 10 : null,
+                promedioRealCsvSeg:
+                    propuestasTiempos.length > 0
+                        ? Math.round((sumNuevo / propuestasTiempos.length) * 10) / 10
+                        : null,
+            },
+            propuestasTiempos,
+            propuestasSusi,
+            noMatcheadosTop,
+        };
+    }
+
+    /**
      * Aplica en la BD los tiempos calibrados (articulo_machine_types) y opcionalmente los códigos Susi.
      */
     async aplicarCalibracionCsv(payload: {

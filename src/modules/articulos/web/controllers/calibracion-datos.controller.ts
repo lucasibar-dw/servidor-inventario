@@ -61,6 +61,29 @@ export class CalibracionDatosController {
         return this.service.previsualizarCsvControlGestion(file.buffer);
     }
 
+    @Post('csv-control-gestion/previsualizar-resumen')
+    async previsualizarResumenCsv(
+        @Body()
+        body: {
+            filasTejeduria: number;
+            filasConTiempoValido: number;
+            grupos: Array<{
+                a: string;
+                m: number;
+                med: number;
+                std: number | null;
+                min: number;
+                max: number;
+                n: number;
+                ef: number | null;
+                da: boolean;
+                tri: boolean;
+            }>;
+        },
+    ) {
+        return this.service.previsualizarResumenCsv(body);
+    }
+
     @Post('csv-control-gestion/aplicar')
     async aplicarCalibracionCsv(
         @Body()
