@@ -15,6 +15,7 @@ export enum UserSector {
     RRHH = 'RRHH',
     DESARROLLO = 'DESARROLLO',
     CALIDAD = 'CALIDAD',
+    IMPORTACIONES = 'IMPORTACIONES',
 }
 
 export class User {

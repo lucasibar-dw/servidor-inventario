@@ -14,6 +14,7 @@ import { ArticulosModule } from './modules/articulos/articulos.module';
 import { VentasModule } from './modules/ventas/ventas.module';
 import { ProduccionModule } from './modules/produccion/produccion.module';
 import { FinanceModule } from './modules/finance/finance.module';
+import { ImportacionesModule } from './modules/importaciones/importaciones.module';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { FinanceModule } from './modules/finance/finance.module';
     ArticulosModule,
     VentasModule,
     ProduccionModule,
+    ImportacionesModule,
   ],
 })
 export class AppModule { }

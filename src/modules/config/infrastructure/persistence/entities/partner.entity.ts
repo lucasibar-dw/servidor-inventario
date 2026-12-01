@@ -6,6 +6,11 @@ export enum PartnerType {
     BOTH = 'BOTH'
 }
 
+export enum PartnerOrigen {
+    NACIONAL = 'NACIONAL',
+    TEMPORAL = 'TEMPORAL',
+}
+
 @Entity('partners')
 export class PartnerEntity {
     @PrimaryGeneratedColumn('uuid')
@@ -23,6 +28,13 @@ export class PartnerEntity {
         default: PartnerType.BOTH
     })
     type: PartnerType;
+
+    @Column({
+        type: 'varchar',
+        length: 20,
+        default: PartnerOrigen.NACIONAL
+    })
+    origen: PartnerOrigen;
 
     @Column({ type: 'varchar', nullable: true })
     email: string | null;

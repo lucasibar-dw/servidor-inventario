@@ -1,7 +1,7 @@
 import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { PartnersService } from '../../application/services/partners.service';
-import { PartnerType } from '../../infrastructure/persistence/entities/partner.entity';
+import { PartnerOrigen, PartnerType } from '../../infrastructure/persistence/entities/partner.entity';
 
 @Controller('partners')
 @UseGuards(JwtAuthGuard)
@@ -9,8 +9,8 @@ export class PartnersController {
     constructor(private readonly service: PartnersService) { }
 
     @Get()
-    findAll(@Query('type') type?: string, @Query('q') q?: string) {
-        return this.service.findAll(type, q);
+    findAll(@Query('type') type?: string, @Query('q') q?: string, @Query('origen') origen?: string) {
+        return this.service.findAll(type, q, origen);
     }
 
     @Get(':id')
@@ -22,6 +22,7 @@ export class PartnersController {
     create(@Body() dto: {
         name: string;
         type?: PartnerType;
+        origen?: PartnerOrigen;
         taxId?: string;
         email?: string;
         phone?: string;

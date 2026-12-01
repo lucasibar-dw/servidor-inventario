@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, ILike } from 'typeorm';
-import { PartnerEntity, PartnerType } from '../../infrastructure/persistence/entities/partner.entity';
+import { PartnerEntity, PartnerOrigen, PartnerType } from '../../infrastructure/persistence/entities/partner.entity';
 
 @Injectable()
 export class PartnersService {
@@ -10,7 +10,7 @@ export class PartnersService {
         private readonly repo: Repository<PartnerEntity>,
     ) { }
 
-    async findAll(type?: string, q?: string): Promise<PartnerEntity[]> {
+    async findAll(type?: string, q?: string, origen?: string): Promise<PartnerEntity[]> {
         const queryBuilder = this.repo.createQueryBuilder('p')
             .where('p.isActive = :isActive', { isActive: true });
 
@@ -19,11 +19,15 @@ export class PartnersService {
             queryBuilder.andWhere('(p.type = :type OR p.type = :both)', { type, both: PartnerType.BOTH });
         }
 
+        if (origen && (origen === PartnerOrigen.NACIONAL || origen === PartnerOrigen.TEMPORAL)) {
+            queryBuilder.andWhere('p.origen = :origen', { origen });
+        }
+
         if (q) {
             queryBuilder.andWhere('(p.name ILIKE :q OR p.taxId ILIKE :q)', { q: `%${q}%` });
         }
 
-        return queryBuilder.getMany();
+        return queryBuilder.orderBy('p.name', 'ASC').getMany();
     }
 
     async findOne(id: string): Promise<PartnerEntity> {
@@ -35,6 +39,7 @@ export class PartnersService {
     async create(dto: {
         name: string;
         type?: PartnerType;
+        origen?: PartnerOrigen;
         taxId?: string;
         email?: string;
         phone?: string;
@@ -43,6 +48,7 @@ export class PartnersService {
         const p = this.repo.create({
             name: dto.name,
             type: dto.type ?? PartnerType.BOTH,
+            origen: dto.origen ?? PartnerOrigen.NACIONAL,
             taxId: dto.taxId ?? null,
             email: dto.email ?? null,
             phone: dto.phone ?? null,
@@ -55,6 +61,7 @@ export class PartnersService {
     async update(id: string, dto: Partial<{
         name: string;
         type: PartnerType;
+        origen: PartnerOrigen;
         taxId: string;
         email: string;
         phone: string;
