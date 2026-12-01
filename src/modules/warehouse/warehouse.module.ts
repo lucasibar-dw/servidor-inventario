@@ -10,6 +10,7 @@ import { DocumentoEntity } from './infrastructure/persistence/entities/documento
 import { ItemEntity } from '../config/infrastructure/persistence/entities/item.entity';
 import { PartnerEntity } from '../config/infrastructure/persistence/entities/partner.entity';
 import { InventoryCheckEntity, InventoryCheckItemEntity } from './infrastructure/persistence/entities/inventory-check.entity';
+import { ImportacionPosicionExcluidaEntity } from '../importaciones/infrastructure/persistence/entities/importacion-posicion-excluida.entity';
 import { EmployeeEntity } from '../hr/domain/entities/employee.entity';
 import { ConfiguracionModule } from '../config/config.module';
 
@@ -47,6 +48,7 @@ import { MaterialAnalysisController } from './web/controllers/material-analysis.
       PartnerEntity,
       InventoryCheckEntity,
       InventoryCheckItemEntity,
+      ImportacionPosicionExcluidaEntity,
       EmployeeEntity,
     ]),
     ConfiguracionModule,

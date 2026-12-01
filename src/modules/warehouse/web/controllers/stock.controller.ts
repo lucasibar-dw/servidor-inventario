@@ -31,8 +31,20 @@ export class StockController {
         @Query('categoryId') categoryId?: string,
         @Query('q') q?: string,
         @Query('limit') limit?: number,
+        @Query('includeRemitoInfo') includeRemitoInfo?: string,
     ) {
-        return this.service.findAll({ depotId, positionId, supplierId, itemId, lotNumber, categoria, categoryId, q, limit }, user);
+        return this.service.findAll({
+            depotId,
+            positionId,
+            supplierId,
+            itemId,
+            lotNumber,
+            categoria,
+            categoryId,
+            q,
+            limit,
+            includeRemitoInfo: includeRemitoInfo === 'true' || includeRemitoInfo === '1',
+        }, user);
     }
 
     @Get('export')

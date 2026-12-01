@@ -7,8 +7,10 @@ import { ItemEntity, RotacionType } from 'src/modules/config/infrastructure/pers
 import { PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
 import { BatchEntity, BatchInspectionStatus, BatchQualityStatus } from '../../infrastructure/persistence/entities/batch.entity';
 import { MovimientosService } from './movimientos.service';
-import { TipoMovimiento } from '../../infrastructure/persistence/entities/movimiento.entity';
+import { MovimientoEntity, MovimientoStatus, TipoMovimiento } from '../../infrastructure/persistence/entities/movimiento.entity';
 import { DocumentoEntity, TipoDocumento, DocumentoStatus } from '../../infrastructure/persistence/entities/documento.entity';
+import { PartnerOrigen } from '../../../config/infrastructure/persistence/entities/partner.entity';
+import { ImportacionPosicionExcluidaEntity } from '../../../importaciones/infrastructure/persistence/entities/importacion-posicion-excluida.entity';
 import { SystemConfigService } from '../../../config/application/services/system-config.service';
 
 @Injectable()
@@ -24,6 +26,10 @@ export class StockService {
         private readonly batchRepo: Repository<BatchEntity>,
         @InjectRepository(DocumentoEntity)
         private readonly docRepo: Repository<DocumentoEntity>,
+        @InjectRepository(MovimientoEntity)
+        private readonly movRepo: Repository<MovimientoEntity>,
+        @InjectRepository(ImportacionPosicionExcluidaEntity)
+        private readonly excluidaRepo: Repository<ImportacionPosicionExcluidaEntity>,
         private readonly movimientosService: MovimientosService,
         private readonly systemConfigService: SystemConfigService,
         private readonly dataSource: DataSource,
@@ -46,6 +52,7 @@ export class StockService {
         categoryId?: string;
         q?: string;
         limit?: number;
+        includeRemitoInfo?: boolean;
     }, user?: any): Promise<any[]> {
         const isAdmin = user?.role?.toUpperCase() === 'ADMIN';
         const allowed = user?.allowedDepotIds || [];
@@ -92,17 +99,121 @@ export class StockService {
 
         if (filters.limit) qb = qb.limit(filters.limit);
 
-    return qb.getMany();
+        const rows = await qb.getMany();
+        if (filters.includeRemitoInfo) {
+            return this.enrichWithRemitoAndImportaciones(rows);
+        }
+        return rows;
+    }
+
+    private async enrichWithRemitoAndImportaciones(rows: StockBalanceEntity[]): Promise<any[]> {
+        if (rows.length === 0) return [];
+
+        const lotIds = Array.from(new Set(rows.map(r => r.lotId).filter((id): id is string => Boolean(id))));
+        const itemIdsNoLot = Array.from(new Set(rows.filter(r => !r.lotId).map(r => r.itemId).filter(Boolean)));
+
+        const docsByKey = new Map<string, Map<string, DocumentoEntity>>();
+
+        const registerMovs = (movs: MovimientoEntity[]) => {
+            for (const mov of movs) {
+                if (!mov.documento) continue;
+                const key = `${mov.itemId}::${mov.lotId ?? 'SIN_LOTE'}`;
+                let docMap = docsByKey.get(key);
+                if (!docMap) {
+                    docMap = new Map();
+                    docsByKey.set(key, docMap);
+                }
+                if (!docMap.has(mov.documento.id)) {
+                    docMap.set(mov.documento.id, mov.documento);
+                }
+            }
+        };
+
+        if (lotIds.length > 0) {
+            const movsWithLot = await this.movRepo
+                .createQueryBuilder('mov')
+                .innerJoinAndSelect('mov.documento', 'doc')
+                .leftJoinAndSelect('doc.partner', 'partner')
+                .where('mov.tipo = :tipo', { tipo: TipoMovimiento.REMITO_ENTRADA })
+                .andWhere('mov.status = :movStatus', { movStatus: MovimientoStatus.ACTIVO })
+                .andWhere('doc.tipo = :docTipo', { docTipo: TipoDocumento.REMITO_ENTRADA })
+                .andWhere('doc.status = :docStatus', { docStatus: DocumentoStatus.ACTIVO })
+                .andWhere('mov.lotId IN (:...lotIds)', { lotIds })
+                .orderBy('doc.fecha', 'DESC')
+                .addOrderBy('doc.createdAt', 'DESC')
+                .getMany();
+            registerMovs(movsWithLot);
+        }
+
+        if (itemIdsNoLot.length > 0) {
+            const movsNoLot = await this.movRepo
+                .createQueryBuilder('mov')
+                .innerJoinAndSelect('mov.documento', 'doc')
+                .leftJoinAndSelect('doc.partner', 'partner')
+                .where('mov.tipo = :tipo', { tipo: TipoMovimiento.REMITO_ENTRADA })
+                .andWhere('mov.status = :movStatus', { movStatus: MovimientoStatus.ACTIVO })
+                .andWhere('doc.tipo = :docTipo', { docTipo: TipoDocumento.REMITO_ENTRADA })
+                .andWhere('doc.status = :docStatus', { docStatus: DocumentoStatus.ACTIVO })
+                .andWhere('mov.lotId IS NULL')
+                .andWhere('mov.itemId IN (:...itemIds)', { itemIds: itemIdsNoLot })
+                .orderBy('doc.fecha', 'DESC')
+                .addOrderBy('doc.createdAt', 'DESC')
+                .getMany();
+            registerMovs(movsNoLot);
+        }
+
+        const temporalDocIdsSet = new Set<string>();
+        for (const docMap of docsByKey.values()) {
+            for (const doc of docMap.values()) {
+                if (doc.partner?.origen === PartnerOrigen.TEMPORAL) {
+                    temporalDocIdsSet.add(doc.id);
+                }
+            }
+        }
+
+        const excludedDocPosSet = new Set<string>();
+        const temporalDocIds = Array.from(temporalDocIdsSet);
+        if (temporalDocIds.length > 0) {
+            const excluidas = await this.excluidaRepo.find({
+                where: { documentoId: In(temporalDocIds) },
+                select: ['documentoId', 'posicionId'],
+            });
+            for (const ex of excluidas) {
+                excludedDocPosSet.add(`${ex.documentoId}::${ex.posicionId}`);
+            }
+        }
+
+        return rows.map((row) => {
+            const key = `${row.itemId}::${row.lotId ?? 'SIN_LOTE'}`;
+            const docMap = docsByKey.get(key);
+            const docs = docMap ? Array.from(docMap.values()) : [];
+
+            const remitoNumeros = Array.from(new Set(docs.map(d => d.numero).filter(Boolean)));
+            const remitoNumero = remitoNumeros.length > 0 ? remitoNumeros.join(', ') : null;
+
+            const temporalDocs = docs.filter(d => d.partner?.origen === PartnerOrigen.TEMPORAL);
+            const visibleEnImportaciones = temporalDocs.some(
+                (doc) => !excludedDocPosSet.has(`${doc.id}::${row.posicionId}`)
+            );
+
+            return {
+                ...row,
+                remitoNumero,
+                visibleEnImportaciones,
+            };
+        });
     }
 
     async exportStock(filters: any, user?: any): Promise<Buffer> {
-        const data = await this.findAll({ ...filters, limit: undefined }, user);
+        const data = await this.findAll({ ...filters, limit: undefined, includeRemitoInfo: true }, user);
 
         const rows = data.map(entry => ({
             'Código': entry.batch?.item?.codigoInterno || '',
             'Material': entry.batch?.item?.descripcion || '',
             'Categoría': entry.batch?.item?.category?.nombre || entry.batch?.item?.categoria || '',
             'Lote/Partida': entry.batch?.lotNumber || '',
+            'Nro. Remito': entry.remitoNumero || '—',
+            'Visible en Importaciones': entry.visibleEnImportaciones ? 'Sí' : 'No',
             'Depósito': entry.posicion?.depot?.nombre || '',
             'Posición': entry.posicion?.codigo || '',
             'Kilos': Number(entry.qtyPrincipal || 0),
@@ -120,6 +231,8 @@ export class StockService {
             { wch: 40 }, // Material
             { wch: 20 }, // Categoría
             { wch: 15 }, // Lote
+            { wch: 20 }, // Nro. Remito
+            { wch: 24 }, // Visible en Importaciones
             { wch: 20 }, // Depósito
             { wch: 10 }, // Posición
             { wch: 12 }, // Kilos
