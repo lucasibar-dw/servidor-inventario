@@ -292,6 +292,16 @@ export interface HiladoPlanillaItem {
     }[];
 }
 
+export interface CambioArticuloHiladoItem {
+    codigoComponente: string;
+    codigoHilado: string;
+    descripcion: string;
+    categoria: string;
+    kgPorDocena: number;
+    gramosPorDocena: number;
+    sinEquivalenciaItem: boolean;
+}
+
 export interface CambioArticuloRef {
     codigoSusana: string;
     codigoCatalogo: string | null;
@@ -300,6 +310,7 @@ export interface CambioArticuloRef {
     talle: string;
     color: string;
     estadoMatch: EstadoMatchArticuloPlanilla;
+    hiladosPorDocena: CambioArticuloHiladoItem[];
 }
 
 export interface CambioPlanillaItem {
@@ -1695,6 +1706,35 @@ export class OrdenesProduccionService implements OnModuleInit {
 
         const buildCambioArticuloRef = (e: ParsedMachineEntry): CambioArticuloRef => {
             const matched = e.matchedArticle ? artByCode.get(e.matchedArticle.codigo.toUpperCase()) : null;
+            const hiladosMap = new Map<string, CambioArticuloHiladoItem>();
+
+            for (const b of matched?.bomRefs || []) {
+                const itemObj = b.item;
+                const codigoHilado = itemObj ? itemObj.codigoInterno : b.codigoComponente;
+                const key = (itemObj ? itemObj.id : b.codigoComponente).toUpperCase();
+                const existing = hiladosMap.get(key);
+                const kg = Number(b.cantidadKgPorDocena) || 0;
+                if (existing) {
+                    existing.kgPorDocena = Math.round((existing.kgPorDocena + kg) * 10000) / 10000;
+                    existing.gramosPorDocena = Math.round(existing.kgPorDocena * 1000 * 10) / 10;
+                } else {
+                    const roundedKg = Math.round(kg * 10000) / 10000;
+                    hiladosMap.set(key, {
+                        codigoComponente: b.codigoComponente,
+                        codigoHilado,
+                        descripcion: itemObj ? itemObj.descripcion : b.descripcionComponente,
+                        categoria: itemObj?.category?.nombre || 'HILADO',
+                        kgPorDocena: roundedKg,
+                        gramosPorDocena: Math.round(roundedKg * 1000 * 10) / 10,
+                        sinEquivalenciaItem: !itemObj,
+                    });
+                }
+            }
+
+            const hiladosPorDocena = Array.from(hiladosMap.values()).sort(
+                (a, b) => b.kgPorDocena - a.kgPorDocena || a.codigoHilado.localeCompare(b.codigoHilado),
+            );
+
             return {
                 codigoSusana: (e.articleRaw || e.articleCode || 'SIN CÓDIGO').trim(),
                 codigoCatalogo: matched ? matched.codigo : null,
@@ -1703,6 +1743,7 @@ export class OrdenesProduccionService implements OnModuleInit {
                 talle: e.talle || matched?.talle || '',
                 color: e.colorRaw || matched?.variante || '',
                 estadoMatch: getEstadoMatchForCatalogItem(matched),
+                hiladosPorDocena,
             };
         };
 
