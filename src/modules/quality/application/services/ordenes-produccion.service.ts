@@ -300,6 +300,9 @@ export interface CambioArticuloHiladoItem {
     kgPorDocena: number;
     gramosPorDocena: number;
     sinEquivalenciaItem: boolean;
+    stockPickingKg?: number;
+    stockTotalKg?: number;
+    posicionesPicking?: string[];
 }
 
 export interface CambioArticuloRef {
@@ -1719,6 +1722,7 @@ export class OrdenesProduccionService implements OnModuleInit {
                     existing.gramosPorDocena = Math.round(existing.kgPorDocena * 1000 * 10) / 10;
                 } else {
                     const roundedKg = Math.round(kg * 10000) / 10000;
+                    const stockInfo = itemObj ? stockByItemId.get(itemObj.id) : undefined;
                     hiladosMap.set(key, {
                         codigoComponente: b.codigoComponente,
                         codigoHilado,
@@ -1727,6 +1731,9 @@ export class OrdenesProduccionService implements OnModuleInit {
                         kgPorDocena: roundedKg,
                         gramosPorDocena: Math.round(roundedKg * 1000 * 10) / 10,
                         sinEquivalenciaItem: !itemObj,
+                        stockPickingKg: Math.round((stockInfo?.pickingKg || 0) * 100) / 100,
+                        stockTotalKg: Math.round((stockInfo?.totalDepositoKg || 0) * 100) / 100,
+                        posicionesPicking: stockInfo?.pickingPositions ? Array.from(stockInfo.pickingPositions) : [],
                     });
                 }
             }
