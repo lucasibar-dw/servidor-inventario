@@ -8,9 +8,9 @@ import {
     Index,
     Unique,
 } from 'typeorm';
-import { DocumentoEntity } from '../../../warehouse/infrastructure/persistence/entities/documento.entity';
-import { PositionEntity } from '../../../warehouse/infrastructure/persistence/entities/depot.entity';
-import { UserEntity } from '../../../config/infrastructure/persistence/entities/user.entity';
+import { DocumentoEntity } from '../../../../warehouse/infrastructure/persistence/entities/documento.entity';
+import { PositionEntity } from '../../../../warehouse/infrastructure/persistence/entities/depot.entity';
+import { UserEntity } from '../../../../config/infrastructure/persistence/entities/user.entity';
 
 @Entity('importaciones_posiciones_excluidas')
 @Unique('UQ_importaciones_doc_pos', ['documentoId', 'posicionId'])
