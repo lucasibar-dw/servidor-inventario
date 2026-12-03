@@ -157,7 +157,7 @@ export class ArticuloItemEquivalenciasService {
                       codigoSusi: e.articulo.codigoSusi || null,
                       descripcion: e.articulo.descripcion,
                       etapa: e.articulo.etapa || null,
-                      tipo: e.articulo.tipo || null,
+                      familia: e.articulo.familia || null,
                       unidadMedida: e.articulo.unidadMedida || null,
                   }
                 : null,
