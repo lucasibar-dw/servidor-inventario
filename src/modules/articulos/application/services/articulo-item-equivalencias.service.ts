@@ -129,6 +129,42 @@ export class ArticuloItemEquivalenciasService {
     }
 
     /**
+     * Obtiene todos los artículos de catálogo vinculados a un ítem de depósito.
+     */
+    async findByItem(itemId: string): Promise<any[]> {
+        await this.asegurarTabla();
+
+        const equivalencias = await this.equivalenciaRepo.find({
+            where: { itemId, activo: true },
+            relations: ['articulo'],
+            order: { ordenPrioridad: 'ASC', codigoArticulo: 'ASC' },
+        });
+
+        return equivalencias.map((e) => ({
+            id: e.id,
+            articuloId: e.articuloId,
+            codigoArticulo: e.codigoArticulo,
+            itemId: e.itemId,
+            codigoItem: e.codigoItem,
+            ordenPrioridad: e.ordenPrioridad,
+            esPrincipal: e.esPrincipal,
+            factorConversion: Number(e.factorConversion),
+            observaciones: e.observaciones,
+            articulo: e.articulo
+                ? {
+                      id: e.articulo.id,
+                      codigo: e.articulo.codigo,
+                      codigoSusi: e.articulo.codigoSusi || null,
+                      descripcion: e.articulo.descripcion,
+                      etapa: e.articulo.etapa || null,
+                      tipo: e.articulo.tipo || null,
+                      unidadMedida: e.articulo.unidadMedida || null,
+                  }
+                : null,
+        }));
+    }
+
+    /**
      * Asocia un ítem de inventario a un artículo con prioridad y factor de conversión.
      */
     async asociarItem(dto: AsociarItemDto): Promise<ArticuloItemEquivalenciaEntity> {

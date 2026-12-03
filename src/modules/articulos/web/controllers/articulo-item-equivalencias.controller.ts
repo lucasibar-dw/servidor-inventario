@@ -54,6 +54,16 @@ export class ArticuloItemEquivalenciasController {
     }
 
     /**
+     * Obtiene todos los artículos de catálogo vinculados a un ítem de inventario
+     * GET /articulos/equivalencias/by-item/:itemId
+     */
+    @Get('equivalencias/by-item/:itemId')
+    @UseGuards(JwtAuthGuard, RolesGuard)
+    async findByItem(@Param('itemId') itemId: string) {
+        return this.equivalenciasService.findByItem(itemId);
+    }
+
+    /**
      * Obtiene los ítems vinculados a un artículo con orden de prioridad y stock físico en tiempo real
      * GET /articulos/:articuloId/equivalencias
      */

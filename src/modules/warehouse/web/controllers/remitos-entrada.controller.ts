@@ -1,10 +1,15 @@
-import { Controller, Get, Post, Delete, Body, Param, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
 import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
 import { Sectors } from '../../../../infrastructure/auth/decorators/sectors.decorator';
 import { CurrentUser } from '../../../../infrastructure/auth/decorators/current-user.decorator';
-import { RemitoEntradaService, CreateRemitoEntradaDto } from '../../application/services/remito-entrada.service';
+import {
+    RemitoEntradaService,
+    CreateRemitoEntradaDto,
+    UpdateRemitoEntradaDto,
+    SplitRemitoLineLotDto,
+} from '../../application/services/remito-entrada.service';
 
 @Controller('remitos-entrada')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -15,6 +20,11 @@ export class RemitosEntradaController {
     @Get()
     findAll() {
         return this.service.findAll();
+    }
+
+    @Get(':id/impact')
+    getImpact(@Param('id') id: string) {
+        return this.service.getImpact(id);
     }
 
     @Get(':id')
@@ -30,6 +40,27 @@ export class RemitosEntradaController {
         return this.service.create({ ...dto, userId: user.id });
     }
 
+    @Patch(':id')
+    @Roles('ADMIN', 'SUPERVISOR')
+    update(
+        @Param('id') id: string,
+        @CurrentUser() user: { id: string },
+        @Body() dto: UpdateRemitoEntradaDto,
+    ) {
+        return this.service.update(id, dto, user?.id);
+    }
+
+    @Post(':id/lines/:movementId/split-lot')
+    @Roles('ADMIN', 'SUPERVISOR')
+    splitLineLot(
+        @Param('id') id: string,
+        @Param('movementId') movementId: string,
+        @CurrentUser() user: { id: string },
+        @Body() dto: SplitRemitoLineLotDto,
+    ) {
+        return this.service.splitLineLot(id, movementId, dto, user?.id);
+    }
+
     @Delete('line/:movementId')
     @Roles('ADMIN', 'SUPERVISOR')
     removeLine(@Param('movementId') movementId: string) {
@@ -38,7 +69,16 @@ export class RemitosEntradaController {
 
     @Delete(':id')
     @Roles('ADMIN', 'SUPERVISOR')
-    remove(@Param('id') id: string) {
-        return this.service.remove(id);
+    remove(
+        @Param('id') id: string,
+        @CurrentUser() user: { id: string },
+        @Query('fromCurrentPositions') fromCurrentPositions?: string,
+        @Query('keepConsumptions') keepConsumptions?: string,
+    ) {
+        return this.service.remove(id, {
+            fromCurrentPositions: fromCurrentPositions === 'true',
+            keepConsumptions: keepConsumptions === 'true',
+            userId: user?.id,
+        });
     }
 }

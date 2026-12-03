@@ -112,22 +112,26 @@ export class ItemsService {
         descripcion: string;
         categoryId?: string | null;
         rotacion?: RotacionType;
-        stockMinimo?: number;
-        stockMaximo?: number;
-        kilosPorCaja?: number;
-        pesoConoKg?: number;
+        stockMinimo?: number | null;
+        stockMaximo?: number | null;
+        kilosPorCaja?: number | null;
+        pesoConoKg?: number | null;
+        costoUnitario?: number | null;
         unidadPrincipal: string;
-        unidadSecundaria?: string;
+        unidadSecundaria?: string | null;
         tono?: TonoType | null;
         supplierId?: string | null;
         boxTypeId?: string | null;
-        leadTime?: number;
+        leadTime?: number | null;
+        observaciones?: string | null;
     }): Promise<ItemEntity> {
         this.validateItemData(dto);
         const codigoTrimmed = (dto.codigoInterno || '').trim();
         if (!codigoTrimmed) {
             throw new BadRequestException('Falta llenar el código interno');
         }
+
+        const obsTrimmed = dto.observaciones !== undefined ? (dto.observaciones?.trim() || null) : undefined;
 
         const existing = await this.repo.findOne({ where: { codigoInterno: codigoTrimmed } });
         if (existing) {
@@ -140,12 +144,14 @@ export class ItemsService {
                     stockMaximo: dto.stockMaximo ?? null,
                     kilosPorCaja: dto.kilosPorCaja ?? null,
                     pesoConoKg: dto.pesoConoKg ?? null,
+                    costoUnitario: dto.costoUnitario ?? 0,
                     unidadPrincipal: dto.unidadPrincipal,
                     unidadSecundaria: dto.unidadSecundaria || null,
                     tono: dto.tono || null,
                     supplierId: dto.supplierId || null,
                     boxTypeId: dto.boxTypeId || null,
                     leadTime: dto.leadTime ?? 7,
+                    meta: obsTrimmed !== undefined ? { ...(existing.meta || {}), observaciones: obsTrimmed } : existing.meta,
                     activo: true,
                 });
                 return this.repo.save(existing);
@@ -163,6 +169,7 @@ export class ItemsService {
             stockMaximo: dto.stockMaximo ?? null,
             kilosPorCaja: dto.kilosPorCaja ?? null,
             pesoConoKg: dto.pesoConoKg ?? null,
+            costoUnitario: dto.costoUnitario ?? 0,
             unidadPrincipal: dto.unidadPrincipal,
             unidadSecundaria: dto.unidadSecundaria || null,
             tono: dto.tono || null,
@@ -170,7 +177,7 @@ export class ItemsService {
             boxTypeId: dto.boxTypeId || null,
             leadTime: dto.leadTime ?? 7,
             activo: true,
-            meta: null,
+            meta: obsTrimmed ? { observaciones: obsTrimmed } : null,
         });
         return this.repo.save(item);
     }
@@ -181,23 +188,24 @@ export class ItemsService {
         categoryId: string | null;
         categoria: string; // Compatibility
         rotacion: RotacionType;
-        stockMinimo: number;
-        stockMaximo: number;
-        kilosPorCaja: number;
-        pesoConoKg: number;
-        costoUnitario?: number;
+        stockMinimo: number | null;
+        stockMaximo: number | null;
+        kilosPorCaja: number | null;
+        pesoConoKg: number | null;
+        costoUnitario?: number | null;
         unidadPrincipal: string;
-        unidadSecundaria: string;
+        unidadSecundaria: string | null;
         tono: TonoType | null;
         supplierId: string | null;
         boxTypeId: string | null;
-        leadTime: number;
+        leadTime: number | null;
+        observaciones: string | null;
         activo: boolean;
         supplierName: string;
     }>): Promise<ItemEntity> {
         this.validateItemData(dto, true);
         const item = await this.findOne(id);
-        const { categoria, supplierName, ...entityData } = dto as any;
+        const { categoria, supplierName, observaciones, ...entityData } = dto as any;
         
         // Sanitize: convert empty strings to null for UUID/Enum fields
         const sanitizedData = { ...entityData };
@@ -206,6 +214,10 @@ export class ItemsService {
         if (sanitizedData.boxTypeId === '') sanitizedData.boxTypeId = null;
         if (sanitizedData.tono === '') sanitizedData.tono = null;
         if (sanitizedData.unidadSecundaria === '') sanitizedData.unidadSecundaria = null;
+        if (observaciones !== undefined) {
+            const nextObs = observaciones?.trim() || null;
+            sanitizedData.meta = { ...(item.meta || {}), observaciones: nextObs };
+        }
 
         // Resolve supplier if supplierName provided but no supplierId
         if (!sanitizedData.supplierId && supplierName) {
