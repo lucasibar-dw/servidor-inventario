@@ -2,10 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, EntityManager, DataSource, IsNull, In } from 'typeorm';
 import { MovimientoEntity, TipoMovimiento, MovimientoStatus } from '../../infrastructure/persistence/entities/movimiento.entity';
-import { DocumentoEntity, DocumentoStatus } from '../../infrastructure/persistence/entities/documento.entity';
+import { DocumentoEntity, DocumentoStatus, TipoDocumento } from '../../infrastructure/persistence/entities/documento.entity';
 import { NotFoundException, BadRequestException } from '@nestjs/common';
 import { StockBalanceEntity } from '../../infrastructure/persistence/entities/stock-balance.entity';
-import { PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
+import { DepotEntity, PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
 import { ItemEntity } from '../../../config/infrastructure/persistence/entities/item.entity';
 import { BatchEntity } from '../../infrastructure/persistence/entities/batch.entity';
 
@@ -48,6 +48,8 @@ export class MovimientosService {
 
         const position = await manager.findOne(PositionEntity, { where: { id: dto.posicionId, activo: true } });
         if (!position) throw new BadRequestException('La posición indicada no existe o está inactiva.');
+        const depot = await manager.findOne(DepotEntity, { where: { id: position.depositoId, activo: true } });
+        if (!depot) throw new BadRequestException('El depósito de la posición indicada está inactivo o archivado.');
         if (dto.depositoId && position.depositoId !== dto.depositoId) {
             throw new BadRequestException('La posición no pertenece al depósito indicado.');
         }
@@ -179,26 +181,71 @@ export class MovimientosService {
         });
         if (!original) throw new NotFoundException(`Movimiento ${movimientoId} no encontrado`);
         if (original.status === MovimientoStatus.ANULADO) throw new BadRequestException('El movimiento ya está anulado');
-        const tipoAnulacion = this.getTipoAnulacion(original.tipo);
+        this.getTipoAnulacion(original.tipo);
 
-        // 1. Marcar original como ANULADO (Audit trail)
-        original.status = MovimientoStatus.ANULADO;
-        await repo.save(original);
+        // Verificar si pertenece a un traslado interno (MOV_INTERNO): debe revertirse atómicamente el par completo
+        let counterpart: MovimientoEntity | null = null;
+        if (
+            original.documentoId &&
+            (original.tipo === TipoMovimiento.AJUSTE_RESTA || original.tipo === TipoMovimiento.AJUSTE_SUMA)
+        ) {
+            const doc = await manager.findOne(DocumentoEntity, { where: { id: original.documentoId } });
+            if (doc && doc.tipo === TipoDocumento.MOV_INTERNO) {
+                const expectedCounterTipo =
+                    original.tipo === TipoMovimiento.AJUSTE_RESTA
+                        ? TipoMovimiento.AJUSTE_SUMA
+                        : TipoMovimiento.AJUSTE_RESTA;
 
-        // 2. Crear movimiento de compensación (mismos datos pero tipo ANULACION)
-        const compMov = await this.registrar({
-            tipo: tipoAnulacion,
-            posicionId: original.posicionId,
-            itemId: original.itemId,
-            lotId: original.lotId,
-            qtyPrincipal: original.qtyPrincipal, // El subscriber usará el multiplicador -1 según el tipo
-            qtySecundaria: original.qtySecundaria,
-            documentoId: original.documentoId,
-            documentoNumero: original.documentoNumero,
-            fecha: new Date().toISOString().split('T')[0], // Fecha de hoy para la anulación
-            userId: original.userId,
-            observaciones: `Anulación de movimiento ${original.id}. ${original.observaciones ?? ''}`,
-        }, manager);
+                counterpart = await repo.findOne({
+                    where: {
+                        documentoId: original.documentoId,
+                        status: MovimientoStatus.ACTIVO,
+                        tipo: expectedCounterTipo,
+                        itemId: original.itemId,
+                        lotId: original.lotId ?? IsNull(),
+                        qtyPrincipal: original.qtyPrincipal,
+                    },
+                    lock: { mode: 'pessimistic_write' },
+                });
+
+                if (!counterpart) {
+                    throw new BadRequestException(
+                        'No se encontró la contraparte activa de este traslado interno. No se puede anular una sola mitad porque duplicaría o destruiría stock.'
+                    );
+                }
+            }
+        }
+
+        const today = new Date().toISOString().split('T')[0];
+        // Si hay contraparte (MOV_INTERNO), anular primero la pata AJUSTE_SUMA (verifica que el destino aún tenga el stock)
+        const pairToCancel = counterpart
+            ? (original.tipo === TipoMovimiento.AJUSTE_SUMA ? [original, counterpart] : [counterpart, original])
+            : [original];
+
+        let primaryCompMov!: MovimientoEntity;
+        for (const mov of pairToCancel) {
+            const compTipo = this.getTipoAnulacion(mov.tipo);
+            mov.status = MovimientoStatus.ANULADO;
+            await repo.save(mov);
+
+            const comp = await this.registrar({
+                tipo: compTipo,
+                posicionId: mov.posicionId,
+                itemId: mov.itemId,
+                lotId: mov.lotId,
+                qtyPrincipal: mov.qtyPrincipal,
+                qtySecundaria: mov.qtySecundaria,
+                documentoId: mov.documentoId,
+                documentoNumero: mov.documentoNumero,
+                fecha: today,
+                userId: mov.userId,
+                observaciones: `Anulación de movimiento ${mov.id}. ${mov.observaciones ?? ''}`,
+            }, manager);
+
+            if (mov.id === original.id) {
+                primaryCompMov = comp;
+            }
+        }
 
         // 3. Si el movimiento pertenece a un remito/documento, verificar si quedan movimientos activos
         if (original.documentoId) {
@@ -220,7 +267,7 @@ export class MovimientosService {
             }
         }
 
-        return compMov;
+        return primaryCompMov;
     }
 
     private getTipoAnulacion(tipo: TipoMovimiento): TipoMovimiento {

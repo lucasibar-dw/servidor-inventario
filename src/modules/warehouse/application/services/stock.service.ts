@@ -390,27 +390,49 @@ export class StockService {
                 throw new BadRequestException('El ajuste dejaría cantidades secundarias negativas');
             }
 
-            let isSuma = true;
-            if (dto.qtyPrincipal < 0) {
-                isSuma = false;
-            } else if (dto.qtyPrincipal === 0 && dto.qtySecundaria != null && dto.qtySecundaria < 0) {
-                isSuma = false;
+            const deltaP = Number(dto.qtyPrincipal || 0);
+            const deltaS = dto.qtySecundaria != null ? Number(dto.qtySecundaria) : 0;
+
+            if (deltaP === 0 && deltaS === 0) {
+                throw new BadRequestException('El ajuste no puede ser cero en ambas cantidades.');
             }
 
-            const tipo = isSuma ? TipoMovimiento.AJUSTE_SUMA : TipoMovimiento.AJUSTE_RESTA;
-
-            await this.movimientosService.registrar({
-                tipo,
+            const basePayload = {
                 depositoId: dto.depositoId,
                 posicionId: dto.posicionId,
                 itemId: dto.itemId,
                 lotId: dto.lotId,
-                qtyPrincipal: Math.abs(dto.qtyPrincipal),
-                qtySecundaria: dto.qtySecundaria != null ? Math.abs(dto.qtySecundaria) : null,
                 fecha: dto.fecha,
                 userId: dto.user?.sub || dto.user?.id || null,
                 observaciones: dto.observaciones ?? null,
-            }, manager);
+            };
+
+            if ((deltaP > 0 && deltaS < 0) || (deltaP < 0 && deltaS > 0)) {
+                // Signos opuestos: dividir en dos movimientos atómicos para no invertir el signo de qtySecundaria
+                await this.movimientosService.registrar({
+                    ...basePayload,
+                    tipo: TipoMovimiento.AJUSTE_SUMA,
+                    qtyPrincipal: deltaP > 0 ? deltaP : 0,
+                    qtySecundaria: deltaS > 0 ? deltaS : null,
+                }, manager);
+
+                await this.movimientosService.registrar({
+                    ...basePayload,
+                    tipo: TipoMovimiento.AJUSTE_RESTA,
+                    qtyPrincipal: deltaP < 0 ? Math.abs(deltaP) : 0,
+                    qtySecundaria: deltaS < 0 ? Math.abs(deltaS) : null,
+                }, manager);
+            } else {
+                const isSuma = deltaP > 0 || (deltaP === 0 && deltaS > 0);
+                const tipo = isSuma ? TipoMovimiento.AJUSTE_SUMA : TipoMovimiento.AJUSTE_RESTA;
+
+                await this.movimientosService.registrar({
+                    ...basePayload,
+                    tipo,
+                    qtyPrincipal: Math.abs(deltaP),
+                    qtySecundaria: dto.qtySecundaria != null ? Math.abs(deltaS) : null,
+                }, manager);
+            }
         });
     }
 
@@ -464,6 +486,11 @@ export class StockService {
 
             for (const item of dto.items) {
                 if (item.posicionIdOrigen === item.posicionIdDestino) continue;
+                const moveP = Number(item.qtyPrincipal || 0);
+                const moveS = item.qtySecundaria != null ? Number(item.qtySecundaria) : null;
+                if (moveP <= 0 && (moveS === null || moveS <= 0)) {
+                    throw new BadRequestException(`La cantidad a trasladar para el ítem ${item.itemId} debe ser mayor a cero.`);
+                }
 
                 const origen = await manager.findOne(StockBalanceEntity, {
                     where: { posicionId: item.posicionIdOrigen, itemId: item.itemId, lotId: item.lotId },
@@ -477,8 +504,10 @@ export class StockService {
                     throw new BadRequestException(`Acceso denegado al depósito de destino ${item.depositoId}`);
                 }
 
-                if (Number(origen.qtyPrincipal) < item.qtyPrincipal)
+                if (Number(origen.qtyPrincipal) < moveP)
                     throw new BadRequestException(`Stock insuficiente para ítem ${item.itemId}: disponible ${origen.qtyPrincipal}`);
+                if (moveS !== null && Number(origen.qtySecundaria ?? 0) < moveS)
+                    throw new BadRequestException(`Cantidad secundaria insuficiente para ítem ${item.itemId}: disponible ${origen.qtySecundaria ?? 0}`);
 
                 const baseMovimiento = {
                     itemId: item.itemId,
@@ -679,6 +708,12 @@ export class StockService {
             let action: 'merged' | 'created';
 
             if (existingBatch && existingBatch.id !== dto.currentLotId) {
+                // Bloquear fusión entre lotes con distinto estado de calidad (evita saltar cuarentena/rechazo)
+                if (currentBatch.qualityStatus !== existingBatch.qualityStatus) {
+                    throw new BadRequestException(
+                        `No se puede fusionar la partida "${currentBatch.lotNumber}" (${currentBatch.qualityStatus}) con "${existingBatch.lotNumber}" (${existingBatch.qualityStatus}) porque tienen distinto estado de Calidad.`
+                    );
+                }
                 // MERGE into existing batch
                 targetBatchId = existingBatch.id;
                 action = 'merged';

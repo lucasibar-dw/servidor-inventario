@@ -1,8 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, EntityManager } from 'typeorm';
+import { Repository, DataSource, EntityManager, In } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
 import { DepotEntity, PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
+import { StockBalanceEntity } from '../../infrastructure/persistence/entities/stock-balance.entity';
+import { TaskPersistenceEntity } from '../../infrastructure/persistence/entities/task.entity';
+import { TaskStatus } from '../../domain/entities/task.entity';
 
 @Injectable()
 export class DepotsService {
@@ -11,8 +14,69 @@ export class DepotsService {
         private readonly depotRepo: Repository<DepotEntity>,
         @InjectRepository(PositionEntity)
         private readonly positionRepo: Repository<PositionEntity>,
+        @InjectRepository(StockBalanceEntity)
+        private readonly stockBalanceRepo: Repository<StockBalanceEntity>,
+        @InjectRepository(TaskPersistenceEntity)
+        private readonly taskRepo: Repository<TaskPersistenceEntity>,
         private readonly dataSource: DataSource,
     ) { }
+
+    private async assertPositionCanDeactivate(p: PositionEntity): Promise<void> {
+        if (String(p.codigo || '').toUpperCase() === 'ENTRADA' || p.meta?.system === true) {
+            throw new BadRequestException('No se puede desactivar la posición de sistema ENTRADA.');
+        }
+
+        const stockRows = await this.stockBalanceRepo
+            .createQueryBuilder('sb')
+            .where('sb.posicionId = :posId', { posId: p.id })
+            .andWhere('(sb.qtyPrincipal > 0.0001 OR COALESCE(sb.qtySecundaria, 0) > 0.0001)')
+            .getMany();
+
+        if (stockRows.length > 0) {
+            const totalKg = stockRows.reduce((s, r) => s + Number(r.qtyPrincipal || 0), 0);
+            throw new ConflictException(
+                `No se puede desactivar la posición "${p.codigo}" porque todavía tiene ${stockRows.length} línea(s) de stock (${totalKg.toFixed(2)} kg). Mové o vaciá la mercadería antes de deshabilitarla.`
+            );
+        }
+
+        const activeTasks = await this.taskRepo.count({
+            where: [
+                { sourcePositionId: p.id, status: In([TaskStatus.PENDING, TaskStatus.IN_PROGRESS]) },
+                { targetPositionId: p.id, status: In([TaskStatus.PENDING, TaskStatus.IN_PROGRESS]) },
+            ],
+        });
+
+        if (activeTasks > 0) {
+            throw new ConflictException(
+                `No se puede desactivar la posición "${p.codigo}" porque tiene ${activeTasks} tarea(s) pendiente(s) o en curso vinculada(s).`
+            );
+        }
+    }
+
+    private async assertDepotCanDeactivate(d: DepotEntity): Promise<void> {
+        const stockRows = await this.stockBalanceRepo
+            .createQueryBuilder('sb')
+            .where('sb.depositoId = :depotId', { depotId: d.id })
+            .andWhere('(sb.qtyPrincipal > 0.0001 OR COALESCE(sb.qtySecundaria, 0) > 0.0001)')
+            .getMany();
+
+        if (stockRows.length > 0) {
+            const totalKg = stockRows.reduce((s, r) => s + Number(r.qtyPrincipal || 0), 0);
+            throw new ConflictException(
+                `No se puede archivar el depósito "${d.nombre}" porque todavía tiene ${stockRows.length} línea(s) de stock (${totalKg.toFixed(2)} kg). Trasladá la mercadería primero.`
+            );
+        }
+
+        const activeTasks = await this.taskRepo.count({
+            where: { depositoId: d.id, status: In([TaskStatus.PENDING, TaskStatus.IN_PROGRESS]) },
+        });
+
+        if (activeTasks > 0) {
+            throw new ConflictException(
+                `No se puede archivar el depósito "${d.nombre}" porque tiene ${activeTasks} tarea(s) pendiente(s) o en curso.`
+            );
+        }
+    }
 
     private isAllowed(user: any, depotId: string): boolean {
         if (!user || !user.role) return false;
@@ -108,12 +172,16 @@ export class DepotsService {
 
      async updateDepot(id: string, dto: Partial<{ nombre: string; planta: string; activo: boolean }>): Promise<DepotEntity> {
          const d = await this.findOneDepot(id);
+         if (dto.activo === false && d.activo !== false) {
+             await this.assertDepotCanDeactivate(d);
+         }
          Object.assign(d, dto);
          return this.depotRepo.save(d);
      }
 
     async removeDepot(id: string): Promise<void> {
         const d = await this.findOneDepot(id);
+        await this.assertDepotCanDeactivate(d);
         d.activo = false;
         await this.depotRepo.save(d);
     }
@@ -154,13 +222,16 @@ export class DepotsService {
 
     async updatePosition(id: string, dto: Partial<{ codigo: string; categoria: string; categoriaPrincipal: string | null; categoriaSecundaria: string | null; metrosCubicos: number; activo: boolean; meta: Record<string, any> }>): Promise<PositionEntity> {
         const p = await this.findOnePosition(id);
-        
+        if (dto.activo === false && p.activo !== false) {
+            await this.assertPositionCanDeactivate(p);
+        }
         Object.assign(p, dto);
         return this.positionRepo.save(p);
     }
 
     async removePosition(id: string): Promise<void> {
         const p = await this.findOnePosition(id);
+        await this.assertPositionCanDeactivate(p);
         p.activo = false;
         await this.positionRepo.save(p);
     }
@@ -170,6 +241,12 @@ export class DepotsService {
     }
 
     async togglePlantStatus(planta: string, activo: boolean): Promise<void> {
+        if (activo === false) {
+            const activeDepots = await this.depotRepo.find({ where: { planta, activo: true } });
+            for (const d of activeDepots) {
+                await this.assertDepotCanDeactivate(d);
+            }
+        }
         await this.depotRepo.update({ planta }, { activo });
     }
     /** Carga a granel de posiciones — ruta temporal para alta masiva */

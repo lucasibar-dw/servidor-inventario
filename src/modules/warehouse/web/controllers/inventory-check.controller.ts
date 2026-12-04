@@ -18,9 +18,9 @@ export class InventoryCheckController {
     @ApiOperation({ summary: 'Create a new inventory check session for a depot or category' })
     create(
         @CurrentUser() user: { id: string },
-        @Body() body: { depositoId: string; categoryId?: string }
+        @Body() body: { depositoId: string; categoryId?: string; forceClosePrevious?: boolean }
     ) {
-        return this.service.create(body.depositoId, user.id, body.categoryId);
+        return this.service.create(body.depositoId, user.id, body.categoryId, Boolean(body.forceClosePrevious));
     }
 
     @Get()
@@ -48,6 +48,7 @@ export class InventoryCheckController {
     }
 
     @Patch(':id/items/:itemId')
+    @Roles('SUPERVISOR', 'ADMIN', 'OPERARIO')
     @ApiOperation({ summary: 'Update a specific item tag and observations' })
     updateItem(
         @Param('id') checkId: string,

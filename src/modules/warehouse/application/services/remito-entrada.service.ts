@@ -280,16 +280,17 @@ export class RemitoEntradaService {
                     // Lógica de Tareas (Putaway)
                     if (pos.codigo.toUpperCase().includes('ENTRADA')) {
                         try {
-                            const targetPosId = await this.tasksService.suggestPosition(itemId, line.categoria || 'GENERAL');
+                            const targetPosId = await this.tasksService.suggestPosition(itemId, line.categoria || 'GENERAL', pos.depositoId);
                             if (targetPosId) {
                                 const task = manager.create(TaskPersistenceEntity, {
                                     id: randomUUID(),
                                     type: TaskType.PUTAWAY,
+                                    depositoId: pos.depositoId,
                                     itemId,
                                     batchId: lotId,
                                     sourcePositionId: effectivePosicionId,
                                     targetPositionId: targetPosId,
-                                    qty: Number(line.qtySecundaria || line.qtyPrincipal),
+                                    qty: Number(line.qtyPrincipal),
                                     status: TaskStatus.PENDING,
                                     priority: 2,
                                 });
@@ -1291,25 +1292,51 @@ export class RemitoEntradaService {
     }
 
     async remove(id: string, options?: CancelRemitoEntradaOptions): Promise<void> {
-        const doc = await this.docRepo.findOne({ where: { id } });
-        if (!doc || doc.status === DocumentoStatus.ANULADO) return;
-
         const useSmartMode = Boolean(options?.fromCurrentPositions || options?.keepConsumptions);
         const today = new Date().toISOString().split('T')[0];
 
         await this.dataSource.transaction(async (manager: EntityManager) => {
+            // Bloquear cabecera para evitar doble anulación concurrente
+            const doc = await manager.findOne(DocumentoEntity, {
+                where: { id },
+                lock: { mode: 'pessimistic_write' },
+            });
+            if (!doc || doc.status === DocumentoStatus.ANULADO) return;
+
             // 1. Anular la cabecera del documento
             doc.status = DocumentoStatus.ANULADO;
             await manager.save(DocumentoEntity, doc);
 
-            // 2. Anular todos sus movimientos activos de entrada
+            // 2. Anular todos sus movimientos activos de entrada (bloqueados)
             const movements = await manager.find(MovimientoEntity, {
                 where: {
                     documentoId: id,
                     tipo: TipoMovimiento.REMITO_ENTRADA,
                     status: MovimientoStatus.ACTIVO,
                 },
+                lock: { mode: 'pessimistic_write' },
             });
+
+            // Cancelar tareas PUTAWAY pendientes asociadas a estos ingresos para no dejar tareas huérfanas
+            for (const mov of movements) {
+                if (mov.lotId) {
+                    await manager.update(
+                        TaskPersistenceEntity,
+                        {
+                            type: TaskType.PUTAWAY,
+                            itemId: mov.itemId,
+                            batchId: mov.lotId,
+                            sourcePositionId: mov.posicionId,
+                            status: TaskStatus.PENDING,
+                        },
+                        {
+                            status: TaskStatus.CANCELLED,
+                            completedAt: new Date(),
+                            resultNotes: `Cancelada automáticamente por anulación de Remito #${doc.numero}`,
+                        },
+                    );
+                }
+            }
 
             if (!useSmartMode) {
                 for (const mov of movements) {

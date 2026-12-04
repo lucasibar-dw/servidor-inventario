@@ -38,6 +38,7 @@ export interface FifoDeductionLine {
     posicionCodigo: string;
     depositoId: string;
     qtyPrincipalDescontada: number;
+    qtySecundariaDescontada?: number | null;
     qtyPrincipalRestanteEnPosicion: number;
 }
 
@@ -92,21 +93,43 @@ export class RemitoSalidaService {
         return { ...doc, lines };
     }
 
-    async preview(lines: RemitoSalidaLineInput[]): Promise<PreviewResult> {
+    async preview(lines: RemitoSalidaLineInput[], manager?: EntityManager): Promise<PreviewResult> {
         const result: FifoDeductionLine[] = [];
         const warnings: string[] = [];
 
-        const pickingPositions = await this.positionRepo.find({ where: { categoria: 'PICKING' } });
+        const posRepo = manager ? manager.getRepository(PositionEntity) : this.positionRepo;
+        const stockRepo = manager ? manager.getRepository(StockBalanceEntity) : this.stockRepo;
+        const itemRepo = manager ? manager.getRepository(ItemEntity) : this.itemRepo;
+        const batchRepo = manager ? manager.getRepository(BatchEntity) : this.batchRepo;
+
+        const pickingPositions = await posRepo
+            .createQueryBuilder('p')
+            .innerJoin('p.depot', 'd')
+            .where('p.categoria = :cat', { cat: 'PICKING' })
+            .andWhere('p.activo = true')
+            .andWhere('d.activo = true')
+            .getMany();
         const pickingIds = pickingPositions.map(p => p.id);
+
+        // Acumulador en memoria para evitar doble asignación si dto.lines repite el mismo ítem
+        const consumedMap = new Map<string, { p: number; s: number }>();
+        const keyOf = (posId: string, itemId: string, lotId: string | null) =>
+            `${posId}::${itemId}::${lotId ?? 'SIN_LOTE'}`;
 
         for (const line of lines) {
             let remaining = Number(line.qtyPrincipal);
-            const item = await this.itemRepo.findOneBy({ id: line.itemId });
+            let remainingSec = line.qtySecundaria != null && Number(line.qtySecundaria) > 0 ? Number(line.qtySecundaria) : null;
+            const item = await itemRepo.findOneBy({ id: line.itemId });
             if (!item) { warnings.push(`Item ${line.itemId} no encontrado`); continue; }
 
             // Si se especifican manualmente la posición y el lote
             if (line.posicionId && line.lotId) {
-                const bal = await this.stockRepo.findOne({
+                const pos = await posRepo.findOne({ where: { id: line.posicionId }, relations: ['depot'] });
+                if (!pos || !pos.activo || pos.depot?.activo === false) {
+                    warnings.push(`La posición ${pos?.codigo ?? line.posicionId} o su depósito están inactivos.`);
+                    continue;
+                }
+                const bal = await stockRepo.findOne({
                     where: { itemId: line.itemId, posicionId: line.posicionId, lotId: line.lotId },
                     relations: ['batch', 'posicion']
                 });
@@ -118,12 +141,24 @@ export class RemitoSalidaService {
                     warnings.push(`El lote ${bal.batch.lotNumber} fue rechazado por Calidad y no puede salir.`);
                     continue;
                 }
-                
-                const available = bal ? Number(bal.qtyPrincipal) : 0;
+
+                const k = keyOf(line.posicionId, line.itemId, line.lotId);
+                const prev = consumedMap.get(k) || { p: 0, s: 0 };
+                const available = Math.max(0, (bal ? Number(bal.qtyPrincipal) : 0) - prev.p);
+                const availableSec = Math.max(0, (bal?.qtySecundaria != null ? Number(bal.qtySecundaria) : 0) - prev.s);
                 const toDeduct = Math.min(remaining, available);
-                
-                const pos = await this.positionRepo.findOneBy({ id: line.posicionId });
-                const batch = await this.batchRepo.findOneBy({ id: line.lotId });
+
+                let toDeductSec: number | null = null;
+                if (remainingSec !== null) {
+                    toDeductSec = Math.min(remainingSec, availableSec);
+                    remainingSec -= toDeductSec;
+                } else if (availableSec > 0 && toDeduct >= available - 0.0001 && available > 0) {
+                    toDeductSec = availableSec;
+                }
+
+                consumedMap.set(k, { p: prev.p + toDeduct, s: prev.s + (toDeductSec ?? 0) });
+
+                const batch = await batchRepo.findOneBy({ id: line.lotId });
 
                 result.push({
                     itemId: line.itemId,
@@ -134,22 +169,23 @@ export class RemitoSalidaService {
                     posicionCodigo: pos?.codigo ?? line.posicionId,
                     depositoId: pos?.depositoId ?? '',
                     qtyPrincipalDescontada: toDeduct,
+                    qtySecundariaDescontada: toDeductSec,
                     qtyPrincipalRestanteEnPosicion: available - toDeduct,
                 });
-                
+
                 remaining -= toDeduct;
-                if (remaining > 0) {
+                if (remaining > 0.0001) {
                     warnings.push(`Stock insuficiente para ${item.descripcion} en posición ${pos?.codigo ?? line.posicionId}: faltan ${remaining.toFixed(2)} unidades`);
                 }
                 continue;
             }
 
             if (pickingIds.length === 0) {
-                warnings.push(`No hay posiciones de tipo PICKING para ${item.descripcion}`);
+                warnings.push(`No hay posiciones activas de tipo PICKING para ${item.descripcion}`);
                 continue;
             }
 
-            const balances = await this.stockRepo
+            const balances = await stockRepo
                 .createQueryBuilder('sb')
                 .innerJoinAndSelect('sb.batch', 'batch')
                 .leftJoinAndSelect('sb.posicion', 'pos')
@@ -163,9 +199,24 @@ export class RemitoSalidaService {
                 .getMany();
 
             for (const bal of balances) {
-                if (remaining <= 0) break;
-                const available = Number(bal.qtyPrincipal);
+                if (remaining <= 0.0001) break;
+                const k = keyOf(bal.posicionId, line.itemId, bal.lotId);
+                const prev = consumedMap.get(k) || { p: 0, s: 0 };
+                const available = Math.max(0, Number(bal.qtyPrincipal) - prev.p);
+                if (available <= 0.0001) continue;
+
+                const availableSec = Math.max(0, (bal.qtySecundaria != null ? Number(bal.qtySecundaria) : 0) - prev.s);
                 const toDeduct = Math.min(remaining, available);
+
+                let toDeductSec: number | null = null;
+                if (remainingSec !== null && remainingSec > 0) {
+                    toDeductSec = Math.min(remainingSec, availableSec);
+                    remainingSec -= toDeductSec;
+                } else if (availableSec > 0 && toDeduct >= available - 0.0001) {
+                    toDeductSec = availableSec;
+                }
+
+                consumedMap.set(k, { p: prev.p + toDeduct, s: prev.s + (toDeductSec ?? 0) });
 
                 result.push({
                     itemId: line.itemId,
@@ -176,13 +227,14 @@ export class RemitoSalidaService {
                     posicionCodigo: (bal as any).posicion?.codigo ?? bal.posicionId,
                     depositoId: bal.depositoId,
                     qtyPrincipalDescontada: toDeduct,
+                    qtySecundariaDescontada: toDeductSec,
                     qtyPrincipalRestanteEnPosicion: available - toDeduct,
                 });
 
                 remaining -= toDeduct;
             }
 
-            if (remaining > 0) {
+            if (remaining > 0.0001) {
                 warnings.push(`Stock insuficiente para ${item.descripcion}: faltan ${remaining.toFixed(2)} unidades en picking`);
             }
         }
@@ -223,7 +275,7 @@ export class RemitoSalidaService {
             });
             const savedDoc = await manager.save(DocumentoEntity, documento);
 
-            const preview = await this.preview(dto.lines);
+            const preview = await this.preview(dto.lines, manager);
             if (preview.warnings.length > 0) {
                 throw new BadRequestException(preview.warnings.join(' '));
             }
@@ -237,6 +289,7 @@ export class RemitoSalidaService {
                     itemId: deduction.itemId,
                     lotId: deduction.lotId,
                     qtyPrincipal: Number(deduction.qtyPrincipalDescontada),
+                    qtySecundaria: deduction.qtySecundariaDescontada != null ? Number(deduction.qtySecundariaDescontada) : null,
                     documentoId: savedDoc.id,
                     documentoNumero: numero,
                     fecha: dto.fecha,
@@ -290,6 +343,12 @@ export class RemitoSalidaService {
         qtySecundaria?: number;
         userId?: string;
     }): Promise<any> {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dto.fecha ?? '')) {
+            throw new BadRequestException('La fecha del despacho debe tener formato AAAA-MM-DD.');
+        }
+        if (!Number.isFinite(Number(dto.qtyPrincipal)) || Number(dto.qtyPrincipal) <= 0) {
+            throw new BadRequestException('La cantidad principal a despachar debe ser mayor a cero.');
+        }
         return this.dataSource.transaction(async (manager: EntityManager) => {
             // Resolve client
             // Resolve client

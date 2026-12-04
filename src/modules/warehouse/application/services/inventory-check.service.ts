@@ -1,6 +1,6 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, IsNull } from 'typeorm';
 import { InventoryCheckEntity, InventoryCheckItemEntity } from '../../infrastructure/persistence/entities/inventory-check.entity';
 import { PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
 import { StockBalanceEntity } from '../../infrastructure/persistence/entities/stock-balance.entity';
@@ -36,19 +36,23 @@ export class InventoryCheckService {
         return partsA.length - partsB.length;
     }
 
-    async create(depositoId: string, userId: string, categoryId?: string) {
-        // 1. If there's an active in-progress check for this depot & category, auto-mark it as COMPLETADO before starting a new one
-        const activeCheckQuery: any = { depositoId, status: 'EN_PROGRESO' };
-        if (categoryId) {
-            activeCheckQuery.categoryId = categoryId;
-        } else {
-            activeCheckQuery.categoryId = null;
-        }
+    async create(depositoId: string, userId: string, categoryId?: string, forceClosePrevious = false) {
+        // 1. Verificar si ya hay un chequeo EN_PROGRESO para este depósito/categoría
+        const activeCheckQuery: any = {
+            depositoId,
+            status: 'EN_PROGRESO',
+            categoryId: categoryId ? categoryId : IsNull(),
+        };
 
         const activeCheck = await this.checkRepo.findOne({
             where: activeCheckQuery
         });
         if (activeCheck) {
+            if (!forceClosePrevious) {
+                throw new ConflictException(
+                    'Ya existe un chequeo de inventario en progreso para este depósito. Retomalo o confirmá explícitamente cerrarlo antes de iniciar uno nuevo.'
+                );
+            }
             activeCheck.status = 'COMPLETADO';
             activeCheck.completedAt = new Date();
             await this.checkRepo.save(activeCheck);
@@ -62,6 +66,7 @@ export class InventoryCheckService {
             .leftJoinAndSelect('batch.supplier', 'supplier')
             .innerJoinAndSelect('sb.posicion', 'pos')
             .where('sb.depositoId = :depositoId', { depositoId })
+            .andWhere('pos.activo = true')
             .andWhere('sb.qtyPrincipal > 0');
 
         if (categoryId) {
@@ -184,6 +189,12 @@ export class InventoryCheckService {
         realQtyPrincipal?: number | null;
         realQtySecundaria?: number | null;
     }) {
+        const check = await this.checkRepo.findOne({ where: { id: checkId } });
+        if (!check) throw new NotFoundException(`Check ${checkId} not found`);
+        if (check.status !== 'EN_PROGRESO') {
+            throw new BadRequestException('No se pueden modificar ítems de un chequeo de inventario que ya fue completado.');
+        }
+
         const item = await this.itemRepo.findOne({ where: { id: itemId, checkId } });
         if (!item) throw new NotFoundException(`Item ${itemId} not found in check ${checkId}`);
 
@@ -200,6 +211,9 @@ export class InventoryCheckService {
     async complete(id: string) {
         const check = await this.checkRepo.findOne({ where: { id } });
         if (!check) throw new NotFoundException(`Check ${id} not found`);
+        if (check.status === 'COMPLETADO') {
+            throw new BadRequestException('El chequeo de inventario ya fue completado anteriormente.');
+        }
 
         check.status = 'COMPLETADO';
         check.completedAt = new Date();

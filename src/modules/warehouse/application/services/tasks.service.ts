@@ -8,6 +8,7 @@ import { StockBalanceEntity } from '../../infrastructure/persistence/entities/st
 import { EmployeeEntity } from '../../../hr/domain/entities/employee.entity';
 import { MovimientosService } from './movimientos.service';
 import { TipoMovimiento } from '../../infrastructure/persistence/entities/movimiento.entity';
+import { DocumentoEntity, TipoDocumento, DocumentoStatus } from '../../infrastructure/persistence/entities/documento.entity';
 import { TaskStatus, TaskType } from 'src/modules/warehouse/domain/entities/task.entity';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -227,6 +228,9 @@ export class TasksService implements OnModuleInit {
     async startTask(taskId: string, employeeId?: string) {
         const task = await this.taskRepo.findOne({ where: { id: taskId } });
         if (!task) throw new NotFoundException('Tarea no encontrada');
+        if (task.status !== TaskStatus.PENDING) {
+            throw new BadRequestException(`Solo se pueden iniciar tareas en estado PENDIENTE (estado actual: ${task.status}).`);
+        }
 
         task.status = TaskStatus.IN_PROGRESS;
         task.startedAt = new Date();
@@ -238,65 +242,102 @@ export class TasksService implements OnModuleInit {
     }
 
     async completeTask(taskId: string, dto: CompleteTaskDto, userId?: string) {
-        const task = await this.taskRepo.findOne({
-            where: { id: taskId },
-            relations: ['sourcePosition', 'targetPosition', 'item', 'batch', 'deposito']
-        });
-        if (!task) throw new NotFoundException('Tarea no encontrada');
+        return this.dataSource.transaction(async (manager) => {
+            const task = await manager.findOne(TaskPersistenceEntity, {
+                where: { id: taskId },
+                lock: { mode: 'pessimistic_write' },
+            });
+            if (!task) throw new NotFoundException('Tarea no encontrada');
+            if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.CANCELLED) {
+                throw new BadRequestException(`No se puede completar una tarea en estado ${task.status}.`);
+            }
 
-        const completedAt = new Date();
-        task.status = TaskStatus.COMPLETED;
-        task.completedAt = completedAt;
-        if (userId) task.assignedUserId = userId;
-        if (dto.completedByEmployeeId) task.completedByEmployeeId = dto.completedByEmployeeId;
+            const completedAt = new Date();
+            task.status = TaskStatus.COMPLETED;
+            task.completedAt = completedAt;
+            if (userId) task.assignedUserId = userId;
+            if (dto.completedByEmployeeId) task.completedByEmployeeId = dto.completedByEmployeeId;
 
-        // Calcular tiempo real
-        if (dto.tiempoRealMinutos != null) {
-            task.tiempoRealMinutos = Math.max(1, Math.round(dto.tiempoRealMinutos));
-        } else if (task.startedAt) {
-            const diffMs = completedAt.getTime() - new Date(task.startedAt).getTime();
-            task.tiempoRealMinutos = Math.max(1, Math.round(diffMs / 60000));
-        } else {
-            // Si nunca se inició formalmente con startTask, asumir el tiempo estimado
-            task.tiempoRealMinutos = task.tiempoEstimadoMinutos || 30;
-        }
+            // Calcular tiempo real
+            if (dto.tiempoRealMinutos != null) {
+                task.tiempoRealMinutos = Math.max(1, Math.round(dto.tiempoRealMinutos));
+            } else if (task.startedAt) {
+                const diffMs = completedAt.getTime() - new Date(task.startedAt).getTime();
+                task.tiempoRealMinutos = Math.max(1, Math.round(diffMs / 60000));
+            } else {
+                // Si nunca se inició formalmente con startTask, asumir el tiempo estimado
+                task.tiempoRealMinutos = task.tiempoEstimadoMinutos || 30;
+            }
 
-        task.resultStatus = dto.resultStatus || 'CONFORME';
-        task.resultNotes = dto.resultNotes || null;
+            task.resultStatus = dto.resultStatus || 'CONFORME';
+            task.resultNotes = dto.resultNotes || null;
 
-        // Posición final confirmada
-        const targetPosId = dto.actualTargetPositionId || task.targetPositionId;
-        if (targetPosId) {
-            task.targetPositionId = targetPosId;
-        }
+            // Posición final confirmada
+            const targetPosId = dto.actualTargetPositionId || task.targetPositionId;
+            if (targetPosId) {
+                task.targetPositionId = targetPosId;
+            }
 
-        // Si la tarea implica movimiento de stock (PUTAWAY, REPLENISHMENT o PICKING) y tiene origen y destino
-        if (task.sourcePositionId && targetPosId && task.itemId && task.qty && task.sourcePositionId !== targetPosId) {
-            const moveQty = dto.actualQty != null ? Number(dto.actualQty) : Number(task.qty);
-            try {
+            // Si la tarea implica movimiento de stock (PUTAWAY, REPLENISHMENT o PICKING) y tiene origen y destino
+            if (task.sourcePositionId && targetPosId && task.itemId && task.qty && task.sourcePositionId !== targetPosId) {
+                const moveQty = dto.actualQty != null ? Number(dto.actualQty) : Number(task.qty);
+                if (!Number.isFinite(moveQty) || moveQty <= 0) {
+                    throw new BadRequestException('La cantidad a mover al completar la tarea debe ser mayor a cero.');
+                }
+
+                const fecha = completedAt.toISOString().split('T')[0];
+                const docNumero = `TASK-${Date.now().toString().slice(-6)}`;
+                const doc = manager.create(DocumentoEntity, {
+                    id: uuidv4(),
+                    tipo: TipoDocumento.MOV_INTERNO,
+                    numero: docNumero,
+                    fecha,
+                    depositoId: task.depositoId || undefined,
+                    observaciones: `Movimiento generado por Tarea #${task.title || task.id.substring(0, 8)}`,
+                    userId: userId || null,
+                    status: DocumentoStatus.ACTIVO,
+                });
+                await manager.save(DocumentoEntity, doc);
+
+                // 1. Descontar de la posición origen
                 await this.movimientosService.registrar({
-                    tipo: TipoMovimiento.MOVE_INTERNO,
+                    tipo: TipoMovimiento.AJUSTE_RESTA,
+                    posicionId: task.sourcePositionId,
+                    itemId: task.itemId,
+                    lotId: task.batchId,
+                    qtyPrincipal: moveQty,
+                    documentoId: doc.id,
+                    documentoNumero: docNumero,
+                    fecha,
+                    userId: userId || null,
+                    observaciones: `Salida por Tarea #${task.title || task.id.substring(0, 8)}`,
+                }, manager);
+
+                // 2. Sumar en la posición destino
+                await this.movimientosService.registrar({
+                    tipo: TipoMovimiento.AJUSTE_SUMA,
                     posicionId: targetPosId,
                     itemId: task.itemId,
                     lotId: task.batchId,
                     qtyPrincipal: moveQty,
-                    fecha: new Date().toISOString().split('T')[0],
+                    documentoId: doc.id,
+                    documentoNumero: docNumero,
+                    fecha,
                     userId: userId || null,
-                    observaciones: `Movimiento generado por Tarea #${task.title || task.id.substring(0, 8)}`,
-                });
-            } catch (err) {
-                console.error('Error registrando movimiento de stock de la tarea:', err);
-                // No bloqueamos el completado de la tarea si falla el movimiento, pero dejamos nota
-                task.resultNotes = (task.resultNotes ? task.resultNotes + ' | ' : '') + `Aviso: El movimiento automático de stock no se completó: ${err.message}`;
+                    observaciones: `Ingreso por Tarea #${task.title || task.id.substring(0, 8)}`,
+                }, manager);
             }
-        }
 
-        return this.taskRepo.save(task);
+            return manager.save(TaskPersistenceEntity, task);
+        });
     }
 
     async cancelTask(taskId: string, reason?: string) {
         const task = await this.taskRepo.findOne({ where: { id: taskId } });
         if (!task) throw new NotFoundException('Tarea no encontrada');
+        if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.CANCELLED) {
+            throw new BadRequestException(`No se puede cancelar una tarea que ya está en estado ${task.status}.`);
+        }
 
         task.status = TaskStatus.CANCELLED;
         task.completedAt = new Date();
@@ -325,6 +366,19 @@ export class TasksService implements OnModuleInit {
             relations: ['sourcePosition', 'targetPosition', 'item', 'batch', 'deposito', 'assignedEmployee']
         });
         if (!task) throw new NotFoundException('Tarea no encontrada');
+
+        const isTerminal = task.status === TaskStatus.COMPLETED || task.status === TaskStatus.CANCELLED;
+        if (isTerminal && (dto.status !== undefined || dto.sourcePositionId !== undefined || dto.targetPositionId !== undefined)) {
+            throw new BadRequestException(`No se puede modificar estado o posiciones de una tarea en estado ${task.status}.`);
+        }
+        if (dto.status !== undefined && dto.status !== task.status) {
+            if (dto.status === TaskStatus.COMPLETED) {
+                throw new BadRequestException('Para completar una tarea utilizá la acción de completado (completeTask) para registrar el movimiento de stock.');
+            }
+            if (![TaskStatus.PENDING, TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED].includes(dto.status as TaskStatus)) {
+                throw new BadRequestException(`Estado de tarea inválido: ${dto.status}`);
+            }
+        }
 
         if (dto.priority !== undefined) task.priority = dto.priority;
         if (dto.assignedEmployeeId !== undefined) task.assignedEmployeeId = dto.assignedEmployeeId || null;
@@ -422,13 +476,21 @@ export class TasksService implements OnModuleInit {
     }
 
     /**
-     * Sugiere posición de destino basada en la categoría del ítem
+     * Sugiere posición de destino basada en la categoría del ítem, respetando el depósito y que esté activo
      */
-    async suggestPosition(itemId: string, itemCategoria: string): Promise<string | null> {
-        const positions = await this.positionRepo.find({
-            where: { activo: true },
-            order: { metrosCubicos: 'DESC' }
-        });
+    async suggestPosition(itemId: string, itemCategoria: string, depositoId?: string): Promise<string | null> {
+        const qb = this.positionRepo
+            .createQueryBuilder('p')
+            .innerJoin('p.depot', 'd')
+            .where('p.activo = true')
+            .andWhere('d.activo = true')
+            .orderBy('p.metrosCubicos', 'DESC');
+
+        if (depositoId) {
+            qb.andWhere('p.depositoId = :depositoId', { depositoId });
+        }
+
+        const positions = await qb.getMany();
 
         const validPositions = positions.filter(p => !p.codigo.toLowerCase().includes('entrada'));
         if (validPositions.length === 0) return null;
