@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import {
@@ -393,6 +393,26 @@ export class QualityLotsService implements OnModuleInit {
         };
     }
 
+    private async assertUserCanAccessBatch(batchId: string, user?: any): Promise<void> {
+        if (!user) return;
+        const { isAdmin, allowedDepotIds } = this.getUserDepotScope(user);
+        if (isAdmin) return;
+        const balances = await this.stockRepo.find({
+            where: { lotId: batchId },
+            select: ['depositoId'],
+        });
+        if (balances.length === 0) return;
+        const hasAccess = balances.some((b) => allowedDepotIds.includes(b.depositoId));
+        if (!hasAccess) {
+            throw new ForbiddenException('No tenés acceso al depósito donde se encuentra este lote.');
+        }
+    }
+
+    private isSupervisorOrAdmin(user?: any): boolean {
+        if (!user?.role) return false;
+        return ['ADMIN', 'SUPERVISOR'].includes(String(user.role).toUpperCase());
+    }
+
     async inspect(
         id: string,
         userLabel: string,
@@ -402,12 +422,40 @@ export class QualityLotsService implements OnModuleInit {
             notes?: string | null;
             blockStock?: boolean;
         },
+        user?: any,
     ) {
         const batch = await this.batchRepo.findOne({ where: { id }, relations: ['item', 'supplier'] });
         if (!batch) throw new NotFoundException('Lote no encontrado.');
 
+        await this.assertUserCanAccessBatch(id, user);
+
         if (!Object.values(BatchInspectionStatus).includes(payload.inspectionStatus)) {
             throw new BadRequestException('Estado de inspección inválido.');
+        }
+
+        const prevQualityStatus = batch.qualityStatus;
+        const effectiveNotes = payload.notes !== undefined
+            ? (payload.notes?.trim() || null)
+            : (batch.qualityNotes?.trim() || null);
+
+        // Exigir motivo al rechazar o retener en cuarentena
+        if (
+            payload.inspectionStatus === BatchInspectionStatus.RECHAZADO ||
+            (payload.inspectionStatus === BatchInspectionStatus.OBSERVADO && payload.blockStock)
+        ) {
+            if (!effectiveNotes) {
+                throw new BadRequestException('Debés ingresar un motivo en Observaciones al rechazar o bloquear un lote en cuarentena.');
+            }
+        }
+
+        // Revertir un lote RECHAZADO a APROBADO requiere rol Supervisor/Admin y justificación obligatoria
+        if (prevQualityStatus === BatchQualityStatus.REJECTED && payload.inspectionStatus === BatchInspectionStatus.APROBADO) {
+            if (user && !this.isSupervisorOrAdmin(user)) {
+                throw new ForbiddenException('Solo un SUPERVISOR o ADMIN puede revertir y liberar un lote previamente RECHAZADO.');
+            }
+            if (!effectiveNotes) {
+                throw new BadRequestException('Debés indicar una justificación obligatoria en Observaciones para liberar un lote RECHAZADO.');
+            }
         }
 
         const nowIso = new Date().toISOString();
@@ -430,6 +478,16 @@ export class QualityLotsService implements OnModuleInit {
             });
         }
 
+        // Si se aprueba con alguna prueba en FALLO, exigir justificación explícita
+        if (payload.inspectionStatus === BatchInspectionStatus.APROBADO) {
+            const hasFailedCheck = (batch.qualityChecks ?? []).some((c) => c.status === 'FALLO');
+            if (hasFailedCheck && !effectiveNotes) {
+                throw new BadRequestException(
+                    'El lote tiene pruebas individuales marcadas con FALLO. Debés ingresar una justificación en Observaciones para aprobarlo por excepción.'
+                );
+            }
+        }
+
         batch.inspectionStatus = payload.inspectionStatus;
         if (payload.notes !== undefined) {
             batch.qualityNotes = payload.notes?.trim() || null;
@@ -438,9 +496,7 @@ export class QualityLotsService implements OnModuleInit {
         if (payload.inspectionStatus === BatchInspectionStatus.SIN_TESTEAR) {
             batch.qualityTestedAt = null;
             batch.qualityTestedBy = null;
-            if (batch.qualityStatus === BatchQualityStatus.REJECTED) {
-                batch.qualityStatus = BatchQualityStatus.RELEASED;
-            }
+            // NUNCA liberar automáticamente un lote que estaba RECHAZADO
         } else {
             batch.qualityTestedAt = new Date();
             batch.qualityTestedBy = userLabel;
@@ -453,27 +509,60 @@ export class QualityLotsService implements OnModuleInit {
                     batch.qualityStatus = BatchQualityStatus.REJECTED;
                     break;
                 case BatchInspectionStatus.OBSERVADO:
-                    batch.qualityStatus = payload.blockStock
-                        ? BatchQualityStatus.QUARANTINE
-                        : BatchQualityStatus.RELEASED;
+                    if (payload.blockStock) {
+                        batch.qualityStatus = BatchQualityStatus.QUARANTINE;
+                    } else if (prevQualityStatus !== BatchQualityStatus.REJECTED) {
+                        batch.qualityStatus = BatchQualityStatus.RELEASED;
+                    }
                     break;
                 case BatchInspectionStatus.IGNORADO:
                 case BatchInspectionStatus.EN_PROCESO:
-                    if (batch.qualityStatus === BatchQualityStatus.REJECTED) {
-                        batch.qualityStatus = BatchQualityStatus.RELEASED;
-                    }
+                    // NUNCA liberar automáticamente un lote RECHAZADO ni en QUARANTINE
                     break;
             }
         }
 
-        return this.batchRepo.save(batch);
+        const saved = await this.batchRepo.save(batch);
+
+        // Si pasó de RELEASED a REJECTED o QUARANTINE, chequear si ya hubo salidas previas de este lote
+        let priorOutflowsWarning: { count: number; totalKg: number } | null = null;
+        if (
+            prevQualityStatus === BatchQualityStatus.RELEASED &&
+            (saved.qualityStatus === BatchQualityStatus.REJECTED || saved.qualityStatus === BatchQualityStatus.QUARANTINE)
+        ) {
+            const rows = await this.dataSource.query(
+                `SELECT COUNT(*)::int AS cnt, COALESCE(SUM("qtyPrincipal"), 0)::numeric AS total_kg
+                 FROM movimientos
+                 WHERE "lotId" = $1
+                   AND status = 'ACTIVO'
+                   AND tipo IN ('REMITO_SALIDA', 'ENTREGA_PRODUCCION')`,
+                [id],
+            );
+            const cnt = Number(rows?.[0]?.cnt || 0);
+            const totalKg = Number(rows?.[0]?.total_kg || 0);
+            if (cnt > 0) {
+                priorOutflowsWarning = { count: cnt, totalKg };
+            }
+        }
+
+        return { ...saved, priorOutflowsWarning };
     }
 
-    async release(id: string, userLabel: string, notes?: string | null) {
+    async release(id: string, userLabel: string, notes?: string | null, user?: any) {
         const batch = await this.batchRepo.findOne({ where: { id }, relations: ['item', 'supplier'] });
         if (!batch) throw new NotFoundException('Lote no encontrado.');
+        await this.assertUserCanAccessBatch(id, user);
+
         if (batch.qualityStatus === BatchQualityStatus.RELEASED) {
             throw new BadRequestException('El lote ya está liberado.');
+        }
+        if (batch.qualityStatus === BatchQualityStatus.REJECTED) {
+            if (user && !this.isSupervisorOrAdmin(user)) {
+                throw new ForbiddenException('Solo un SUPERVISOR o ADMIN puede liberar un lote que fue RECHAZADO.');
+            }
+            if (!notes?.trim()) {
+                throw new BadRequestException('Debés ingresar una justificación obligatoria para liberar un lote RECHAZADO.');
+            }
         }
         batch.qualityStatus = BatchQualityStatus.RELEASED;
         batch.inspectionStatus = BatchInspectionStatus.APROBADO;
@@ -493,16 +582,44 @@ export class QualityLotsService implements OnModuleInit {
         return { quarantineEnabled };
     }
 
-    async releaseAll(userLabel: string) {
+    async releaseAll(userLabel: string, user?: any) {
+        const { isAdmin, allowedDepotIds } = this.getUserDepotScope(user);
+
+        // Excluir lotes retenidos intencionalmente como OBSERVADO y respetar depósitos permitidos del usuario
+        const qb = this.batchRepo.createQueryBuilder('b')
+            .select('b.id', 'id')
+            .where('b.qualityStatus = :status', { status: BatchQualityStatus.QUARANTINE })
+            .andWhere('b.inspectionStatus <> :observado', { observado: BatchInspectionStatus.OBSERVADO });
+
+        if (!isAdmin) {
+            if (allowedDepotIds.length === 0) {
+                return { releasedCount: 0 };
+            }
+            qb.andWhere(
+                `EXISTS (
+                    SELECT 1 FROM stock_balance sb
+                    WHERE sb."lotId" = b.id AND sb."depositoId" IN (:...allowedDepotIds)
+                )`,
+                { allowedDepotIds },
+            );
+        }
+
+        const rows = await qb.getRawMany();
+        const ids = rows.map((r) => r.id);
+        if (ids.length === 0) {
+            return { releasedCount: 0 };
+        }
+
         const result = await this.batchRepo.createQueryBuilder()
             .update(BatchEntity)
             .set({
                 qualityStatus: BatchQualityStatus.RELEASED,
+                inspectionStatus: BatchInspectionStatus.APROBADO,
                 qualityTestedAt: new Date(),
                 qualityTestedBy: userLabel,
                 qualityNotes: 'Aprobación masiva de cuarentena',
             })
-            .where('qualityStatus = :status', { status: BatchQualityStatus.QUARANTINE })
+            .whereInIds(ids)
             .execute();
 
         return { releasedCount: result.affected || 0 };

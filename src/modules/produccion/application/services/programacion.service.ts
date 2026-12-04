@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource } from 'typeorm';
 import { ProgramacionMaquinaEntity, EstadoBloqueProgramacion } from '../../domain/entities/programacion-maquina.entity';
@@ -209,16 +209,70 @@ export class ProgramacionService implements OnModuleInit {
         return pedidosConSaldos;
     }
 
+    private assertBlockEditable(bloque: ProgramacionMaquinaEntity, accion: string): void {
+        if (
+            bloque.estado === EstadoBloqueProgramacion.EN_CURSO ||
+            bloque.estado === EstadoBloqueProgramacion.COMPLETADO ||
+            Number(bloque.cantidadProducidaPacks || 0) > 0
+        ) {
+            throw new BadRequestException(
+                `No se puede ${accion} un bloque que está en estado "${bloque.estado}" o ya tiene producción registrada (${bloque.cantidadProducidaPacks} packs).`
+            );
+        }
+    }
+
+    private async assertNoOverlap(
+        maquinaId: string,
+        tipoPlan: string,
+        fechaInicio: Date,
+        fechaFin: Date,
+        excludeId?: string,
+    ): Promise<void> {
+        if (isNaN(fechaInicio.getTime()) || isNaN(fechaFin.getTime()) || fechaFin <= fechaInicio) {
+            throw new BadRequestException('La fecha de fin del bloque debe ser posterior a la fecha de inicio.');
+        }
+
+        const qb = this.programacionRepo.createQueryBuilder('b')
+            .where('b.maquina_id = :maquinaId', { maquinaId })
+            .andWhere('b.tipo_plan = :tipoPlan', { tipoPlan })
+            .andWhere("b.estado <> 'CANCELADO'")
+            .andWhere('b.fecha_inicio < :fechaFin AND b.fecha_fin > :fechaInicio', { fechaInicio, fechaFin });
+
+        if (excludeId) {
+            qb.andWhere('b.id <> :excludeId', { excludeId });
+        }
+
+        const conflict = await qb.getOne();
+        if (conflict) {
+            throw new ConflictException(
+                `La máquina #${conflict.maquinaNumero} ya tiene el pedido #${conflict.numeroPedido} (${conflict.articuloCodigo}) solapado en ese horario.`
+            );
+        }
+    }
+
     /**
      * Asigna un pedido a una máquina creando un bloque de programación
      */
     async asignarBloque(dto: AsignarBloqueDto) {
         await this.ensureSchema();
 
+        const qtyPacks = Number(dto.cantidadProgramadaPacks);
+        if (!Number.isFinite(qtyPacks) || qtyPacks <= 0) {
+            throw new BadRequestException('La cantidad programada de packs debe ser mayor a cero.');
+        }
+
         const maquina = await this.machineRepo.findOne({ where: { id: dto.maquinaId } });
         if (!maquina) {
             throw new NotFoundException(`Máquina con ID ${dto.maquinaId} no encontrada`);
         }
+        if (String((maquina as any).status || '').toUpperCase() === 'PARADA') {
+            throw new BadRequestException(`La máquina #${maquina.number} se encuentra PARADA y no puede recibir nueva programación.`);
+        }
+
+        const fechaInicio = new Date(dto.fechaInicio);
+        const fechaFin = new Date(dto.fechaFin);
+        const tipoPlan = dto.tipoPlan || 'REAL';
+        await this.assertNoOverlap(dto.maquinaId, tipoPlan, fechaInicio, fechaFin);
 
         let pedido: BalancePedidoVentaEntity | null = null;
         if (dto.pedidoId) {
@@ -226,7 +280,7 @@ export class ProgramacionService implements OnModuleInit {
         }
 
         const bloque = this.programacionRepo.create({
-            tipoPlan: dto.tipoPlan || 'REAL',
+            tipoPlan,
             pedidoId: dto.pedidoId || null,
             numeroPedido: dto.numeroPedido,
             cliente: dto.cliente,
@@ -235,9 +289,9 @@ export class ProgramacionService implements OnModuleInit {
             talle: dto.talle || pedido?.talle || null,
             maquinaId: dto.maquinaId,
             maquinaNumero: maquina.number,
-            fechaInicio: new Date(dto.fechaInicio),
-            fechaFin: new Date(dto.fechaFin),
-            cantidadProgramadaPacks: Number(dto.cantidadProgramadaPacks),
+            fechaInicio,
+            fechaFin,
+            cantidadProgramadaPacks: qtyPacks,
             cantidadProducidaPacks: 0,
             colorIdentificador: dto.colorIdentificador || null,
             observaciones: dto.observaciones || null,
@@ -257,18 +311,27 @@ export class ProgramacionService implements OnModuleInit {
         if (!bloque) {
             throw new NotFoundException(`Bloque de programación con ID ${id} no encontrado`);
         }
+        this.assertBlockEditable(bloque, 'mover');
 
+        const targetMaquinaId = dto.nuevaMaquinaId || bloque.maquinaId;
         if (dto.nuevaMaquinaId && dto.nuevaMaquinaId !== bloque.maquinaId) {
             const nuevaMaquina = await this.machineRepo.findOne({ where: { id: dto.nuevaMaquinaId } });
             if (!nuevaMaquina) {
                 throw new NotFoundException(`Máquina destino no encontrada`);
             }
+            if (String((nuevaMaquina as any).status || '').toUpperCase() === 'PARADA') {
+                throw new BadRequestException(`La máquina destino #${nuevaMaquina.number} se encuentra PARADA.`);
+            }
             bloque.maquinaId = dto.nuevaMaquinaId;
             bloque.maquinaNumero = nuevaMaquina.number;
         }
 
-        bloque.fechaInicio = new Date(dto.nuevaFechaInicio);
-        bloque.fechaFin = new Date(dto.nuevaFechaFin);
+        const nuevaInicio = new Date(dto.nuevaFechaInicio);
+        const nuevaFin = new Date(dto.nuevaFechaFin);
+        await this.assertNoOverlap(targetMaquinaId, bloque.tipoPlan, nuevaInicio, nuevaFin, bloque.id);
+
+        bloque.fechaInicio = nuevaInicio;
+        bloque.fechaFin = nuevaFin;
 
         return await this.programacionRepo.save(bloque);
     }
@@ -288,12 +351,19 @@ export class ProgramacionService implements OnModuleInit {
             if (!bloqueOriginal) {
                 throw new NotFoundException(`Bloque con ID ${id} no encontrado`);
             }
+            this.assertBlockEditable(bloqueOriginal, 'dividir');
 
             const cantOriginal = Number(dto.cantidadLoteOriginal);
             const cantNueva = Number(dto.cantidadNuevoLote);
 
-            if (cantOriginal <= 0 || cantNueva <= 0) {
+            if (!Number.isFinite(cantOriginal) || !Number.isFinite(cantNueva) || cantOriginal <= 0 || cantNueva <= 0) {
                 throw new BadRequestException('Las cantidades de los lotes deben ser mayores a cero.');
+            }
+            const totalOriginal = Number(bloqueOriginal.cantidadProgramadaPacks);
+            if (Math.abs((cantOriginal + cantNueva) - totalOriginal) > 0.01) {
+                throw new BadRequestException(
+                    `La suma de ambas fracciones (${cantOriginal + cantNueva}) debe coincidir exactamente con el bloque original (${totalOriginal} packs).`
+                );
             }
 
             const totalMs = new Date(bloqueOriginal.fechaFin).getTime() - new Date(bloqueOriginal.fechaInicio).getTime();
@@ -550,7 +620,9 @@ export class ProgramacionService implements OnModuleInit {
             const qbDelete = queryRunner.manager.createQueryBuilder()
                 .delete()
                 .from(ProgramacionMaquinaEntity)
-                .where('tipo_plan = \'REAL\' AND fecha_inicio >= :desde', { desde });
+                .where('tipo_plan = \'REAL\' AND fecha_inicio >= :desde', { desde })
+                .andWhere("estado NOT IN ('EN_CURSO', 'COMPLETADO')")
+                .andWhere('COALESCE(cantidad_producida_packs, 0) <= 0');
 
             const qbSelect = queryRunner.manager.createQueryBuilder(ProgramacionMaquinaEntity, 'b')
                 .where('b.tipo_plan = \'IDEAL\' AND b.fecha_inicio >= :desde', { desde });
@@ -623,6 +695,7 @@ export class ProgramacionService implements OnModuleInit {
         if (!bloque) {
             throw new NotFoundException(`Bloque con ID ${id} no encontrado`);
         }
+        this.assertBlockEditable(bloque, 'eliminar');
         await this.programacionRepo.remove(bloque);
         return { success: true, message: 'Bloque eliminado correctamente' };
     }
@@ -632,6 +705,10 @@ export class ProgramacionService implements OnModuleInit {
      */
     async actualizarEstado(id: string, estado: string) {
         await this.ensureSchema();
+
+        if (!Object.values(EstadoBloqueProgramacion).includes(estado as EstadoBloqueProgramacion)) {
+            throw new BadRequestException(`Estado de bloque inválido: "${estado}".`);
+        }
 
         const bloque = await this.programacionRepo.findOne({ where: { id } });
         if (!bloque) {

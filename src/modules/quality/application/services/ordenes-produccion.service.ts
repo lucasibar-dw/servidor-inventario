@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import * as fs from 'fs';
@@ -655,7 +655,7 @@ export class OrdenesProduccionService implements OnModuleInit {
         const rows = await this.dataSource.query(`
             SELECT id, fecha, archivos, creado_en, datos_completos
             FROM planillas_produccion_diaria
-            ORDER BY actualizado_en DESC, creado_en DESC
+            ORDER BY creado_en DESC
             LIMIT 1
         `);
         if (!rows || rows.length === 0) return null;
@@ -676,6 +676,7 @@ export class OrdenesProduccionService implements OnModuleInit {
             return this.procesarPlanillaConEntradas(rawMaquinas, row.archivos || [], row.id, {
                 plantaId,
                 sector,
+                skipTimestampBump: true,
             });
         }
         const result: ProduccionParseResult = row.datos_completos;
@@ -689,7 +690,7 @@ export class OrdenesProduccionService implements OnModuleInit {
         return this.dataSource.query(`
             SELECT id, fecha, archivos, resumen, creado_por, creado_en, actualizado_en
             FROM planillas_produccion_diaria
-            ORDER BY actualizado_en DESC, creado_en DESC
+            ORDER BY creado_en DESC
             LIMIT 30
         `);
     }
@@ -718,6 +719,7 @@ export class OrdenesProduccionService implements OnModuleInit {
             return this.procesarPlanillaConEntradas(rawMaquinas, row.archivos || [], row.id, {
                 plantaId,
                 sector,
+                skipTimestampBump: true,
             });
         }
         const result: ProduccionParseResult = row.datos_completos;
@@ -728,8 +730,15 @@ export class OrdenesProduccionService implements OnModuleInit {
 
     async limpiarPlanillas(): Promise<{ deleted: boolean; message: string }> {
         await this.ensureSchemaAndSeed();
-        await this.dataSource.query(`DELETE FROM planillas_produccion_diaria`);
-        return { deleted: true, message: 'Se eliminaron todas las planillas cargadas previamente.' };
+        await this.dataSource.query(`
+            DELETE FROM planillas_produccion_diaria
+            WHERE id NOT IN (
+                SELECT id FROM planillas_produccion_diaria
+                ORDER BY creado_en DESC
+                LIMIT 1
+            )
+        `);
+        return { deleted: true, message: 'Se eliminaron las planillas históricas (se conservó la planilla vigente más reciente).' };
     }
 
     async eliminarPlanilla(id: string): Promise<{ deleted: boolean; message: string }> {
@@ -1088,7 +1097,7 @@ export class OrdenesProduccionService implements OnModuleInit {
         allRawEntriesInput: ParsedMachineEntry[],
         archivosProcesados: any[] = [],
         existingId?: string,
-        options?: { plantaId?: string; sector?: string; fechaFiltro?: string },
+        options?: { plantaId?: string; sector?: string; fechaFiltro?: string; skipTimestampBump?: boolean },
     ): Promise<ProduccionParseResult> {
         await this.ensureSchemaAndSeed();
 
@@ -2593,20 +2602,22 @@ export class OrdenesProduccionService implements OnModuleInit {
         // Guardar o actualizar en planillas_produccion_diaria
         const fechaKey = result.fechas.join(', ') || new Date().toISOString().slice(0, 10);
         if (existingId) {
-            await this.dataSource.query(
-                `
-                UPDATE planillas_produccion_diaria
-                SET resumen = $1::jsonb,
-                    datos_completos = $2::jsonb,
-                    actualizado_en = NOW()
-                WHERE id = $3
-                `,
-                [
-                    JSON.stringify(result.resumenAlertas),
-                    JSON.stringify(result),
-                    existingId,
-                ],
-            );
+            if (!options?.skipTimestampBump) {
+                await this.dataSource.query(
+                    `
+                    UPDATE planillas_produccion_diaria
+                    SET resumen = $1::jsonb,
+                        datos_completos = $2::jsonb,
+                        actualizado_en = NOW()
+                    WHERE id = $3
+                    `,
+                    [
+                        JSON.stringify(result.resumenAlertas),
+                        JSON.stringify(result),
+                        existingId,
+                    ],
+                );
+            }
             result.planillaId = existingId;
         } else {
             const saved = await this.dataSource.query(
@@ -3292,6 +3303,28 @@ export class OrdenesProduccionService implements OnModuleInit {
         observaciones?: string;
     }): Promise<any> {
         await this.ensureSchemaAndSeed();
+        const numeroPedido = (dto.numeroPedido || '').trim().toUpperCase();
+        const articuloCodigo = (dto.articuloCodigo || '').trim().toUpperCase();
+        if (!numeroPedido || !articuloCodigo) {
+            throw new BadRequestException('El número de pedido y el código de artículo son obligatorios.');
+        }
+
+        const pedidas = Number(dto.docenasPedidas) || 0;
+        const tejidas = Number(dto.docenasTejidas) || 0;
+        const costuradas = Number(dto.docenasCosturadas) || 0;
+        const empaquetadas = Number(dto.docenasEmpaquetadas) || 0;
+        if (pedidas <= 0 || tejidas < 0 || costuradas < 0 || empaquetadas < 0) {
+            throw new BadRequestException('Las docenas pedidas deben ser mayores a 0 y los avances no pueden ser negativos.');
+        }
+
+        const dup = await this.dataSource.query(
+            `SELECT id FROM pedidos_produccion WHERE numero_pedido = $1 LIMIT 1`,
+            [numeroPedido],
+        );
+        if (dup && dup.length > 0) {
+            throw new ConflictException(`Ya existe un pedido de producción con el número "${numeroPedido}".`);
+        }
+
         const res = await this.dataSource.query(
             `
             INSERT INTO pedidos_produccion (
@@ -3302,16 +3335,16 @@ export class OrdenesProduccionService implements OnModuleInit {
             RETURNING *
             `,
             [
-                dto.numeroPedido.trim().toUpperCase(),
+                numeroPedido,
                 dto.clienteMarca || 'ADIDAS',
-                dto.articuloCodigo.trim().toUpperCase(),
-                dto.codigoSusi || dto.articuloCodigo,
+                articuloCodigo,
+                dto.codigoSusi || articuloCodigo,
                 dto.talle || null,
                 dto.colorDescripcion || null,
-                Number(dto.docenasPedidas) || 0,
-                Number(dto.docenasTejidas) || 0,
-                Number(dto.docenasCosturadas) || 0,
-                Number(dto.docenasEmpaquetadas) || 0,
+                pedidas,
+                tejidas,
+                costuradas,
+                empaquetadas,
                 dto.posicionActual || 'TEJ-CANASTO-01',
                 dto.prioridad || 'NORMAL',
                 dto.fechaEntrega || null,
@@ -3334,6 +3367,16 @@ export class OrdenesProduccionService implements OnModuleInit {
         },
     ): Promise<any> {
         await this.ensureSchemaAndSeed();
+        for (const [label, val] of [
+            ['docenas pedidas', dto.docenasPedidas],
+            ['docenas tejidas', dto.docenasTejidas],
+            ['docenas costuradas', dto.docenasCosturadas],
+            ['docenas empaquetadas', dto.docenasEmpaquetadas],
+        ] as const) {
+            if (val !== undefined && val !== null && (!Number.isFinite(Number(val)) || Number(val) < 0)) {
+                throw new BadRequestException(`El valor de ${label} no puede ser negativo.`);
+            }
+        }
         const res = await this.dataSource.query(
             `
             UPDATE pedidos_produccion
@@ -3381,10 +3424,11 @@ export class OrdenesProduccionService implements OnModuleInit {
                 [numPedido],
             );
             if (existing && existing.length > 0) {
+                // No pisar avances manuales mayores ya registrados
                 await this.dataSource.query(
                     `
                     UPDATE pedidos_produccion
-                    SET docenas_tejidas = $2,
+                    SET docenas_tejidas = GREATEST(COALESCE(docenas_tejidas, 0), $2),
                         actualizado_en = NOW()
                     WHERE id = $1
                     `,

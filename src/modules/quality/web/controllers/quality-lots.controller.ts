@@ -35,7 +35,7 @@ export class QualityLotsController {
     @Roles('ADMIN', 'SUPERVISOR')
     @Sectors('CALIDAD')
     releaseAll(@Request() request: any) {
-        return this.service.releaseAll(request.user?.username ?? request.user?.id ?? 'Usuario');
+        return this.service.releaseAll(request.user?.username ?? request.user?.id ?? 'Usuario', request.user);
     }
 
     @Get('localized/filters')
@@ -116,7 +116,7 @@ export class QualityLotsController {
     @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
     @Sectors('CALIDAD')
     release(@Param('id') id: string, @Body() body: { notes?: string | null }, @Request() request: any) {
-        return this.service.release(id, request.user?.username ?? request.user?.id ?? 'Usuario', body.notes);
+        return this.service.release(id, request.user?.username ?? request.user?.id ?? 'Usuario', body.notes, request.user);
     }
 
     @Patch(':id/inspect')
@@ -133,6 +133,6 @@ export class QualityLotsController {
         },
         @Request() request: any,
     ) {
-        return this.service.inspect(id, request.user?.username ?? request.user?.id ?? 'Usuario', body);
+        return this.service.inspect(id, request.user?.username ?? request.user?.id ?? 'Usuario', body, request.user);
     }
 }

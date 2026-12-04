@@ -16,6 +16,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
 import { Sectors } from '../../../../infrastructure/auth/decorators/sectors.decorator';
 import { OrdenesProduccionService, ProduccionParseResult } from '../../application/services/ordenes-produccion.service';
 
@@ -147,11 +148,15 @@ export class OrdenesProduccionController {
     }
 
     @Delete('planillas')
+    @Roles('ADMIN', 'SUPERVISOR')
+    @Sectors('PRODUCCION')
     async limpiarPlanillas() {
         return this.service.limpiarPlanillas();
     }
 
     @Delete('planillas/:id')
+    @Roles('ADMIN', 'SUPERVISOR')
+    @Sectors('PRODUCCION')
     async eliminarPlanilla(@Param('id') id: string) {
         return this.service.eliminarPlanilla(id);
     }
