@@ -1,6 +1,6 @@
-import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, OnModuleInit, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between, LessThanOrEqual, MoreThanOrEqual, Not, DataSource, In } from 'typeorm';
+import { Repository, Between, LessThanOrEqual, MoreThanOrEqual, Not, DataSource, In, IsNull } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
 import { PlantEntity } from '../domain/entities/plant.entity';
 import { MachineTypeEntity } from '../domain/entities/machine-type.entity';
@@ -945,14 +945,27 @@ export class MaintenanceService implements OnModuleInit {
         generatedBy: string;
     }) {
         const machine = await this.machineRepo.findOneBy({ id: dto.machineId });
-        if (!machine) throw new Error('Machine not found');
+        if (!machine) throw new BadRequestException('Máquina no encontrada.');
+
+        const start = new Date(dto.startTime);
+        const end = dto.endTime ? new Date(dto.endTime) : null;
+        if (isNaN(start.getTime())) throw new BadRequestException('Fecha de inicio inválida.');
+        if (end && (isNaN(end.getTime()) || end <= start)) {
+            throw new BadRequestException('La fecha de fin del cambio debe ser posterior a la fecha de inicio.');
+        }
+        if (!end) {
+            const active = await this.changeRepo.findOne({ where: { machineId: dto.machineId, endTime: IsNull() } });
+            if (active) {
+                throw new ConflictException(`La máquina #${machine.number} ya tiene un cambio de artículo abierto en curso. Cerralo antes de abrir uno nuevo.`);
+            }
+        }
 
         const change = this.changeRepo.create({
             id: uuidv4(),
             machineId: dto.machineId,
             changeTypes: dto.changeTypes,
-            startTime: new Date(dto.startTime),
-            endTime: dto.endTime ? new Date(dto.endTime) : null,
+            startTime: start,
+            endTime: end,
             observation: dto.observation || null,
             generatedBy: dto.generatedBy,
         });
@@ -972,7 +985,7 @@ export class MaintenanceService implements OnModuleInit {
         observation?: string;
         generatedBy: string;
     }>) {
-        if (!items || items.length === 0) throw new Error('No changes provided');
+        if (!items || items.length === 0) throw new BadRequestException('No se enviaron cambios.');
 
         // Validate all machines exist upfront
         const machineIds = [...new Set(items.map(i => i.machineId))];
@@ -980,7 +993,28 @@ export class MaintenanceService implements OnModuleInit {
         if (machines.length !== machineIds.length) {
             const found = new Set(machines.map(m => m.id));
             const missing = machineIds.filter(id => !found.has(id));
-            throw new Error(`Machines not found: ${missing.join(', ')}`);
+            throw new BadRequestException(`Máquinas no encontradas: ${missing.join(', ')}`);
+        }
+
+        const machineById = new Map(machines.map(m => [m.id, m]));
+        const openInBatch = new Set<string>();
+        for (const dto of items) {
+            const start = new Date(dto.startTime);
+            const end = dto.endTime ? new Date(dto.endTime) : null;
+            if (isNaN(start.getTime())) throw new BadRequestException('Fecha de inicio inválida.');
+            if (end && (isNaN(end.getTime()) || end <= start)) {
+                throw new BadRequestException(`La fecha de fin debe ser posterior al inicio (máquina #${machineById.get(dto.machineId)?.number ?? dto.machineId}).`);
+            }
+            if (!end) {
+                if (openInBatch.has(dto.machineId)) {
+                    throw new ConflictException(`La máquina #${machineById.get(dto.machineId)?.number} aparece duplicada con más de un cambio abierto en el mismo envío.`);
+                }
+                openInBatch.add(dto.machineId);
+                const active = await this.changeRepo.findOne({ where: { machineId: dto.machineId, endTime: IsNull() } });
+                if (active) {
+                    throw new ConflictException(`La máquina #${machineById.get(dto.machineId)?.number} ya tiene un cambio abierto en curso.`);
+                }
+            }
         }
 
         // Save all in a single transaction
@@ -1088,11 +1122,12 @@ export class MaintenanceService implements OnModuleInit {
         generatedBy?: string;
     }) {
         const change = await this.changeRepo.findOne({ where: { id } });
-        if (!change) throw new Error('Machine change not found');
+        if (!change) throw new BadRequestException('Cambio de máquina no encontrado.');
 
+        const oldMachineId = change.machineId;
         if (dto.machineId !== undefined) {
             const machine = await this.machineRepo.findOneBy({ id: dto.machineId });
-            if (!machine) throw new Error('Machine not found');
+            if (!machine) throw new BadRequestException('Máquina no encontrada.');
             change.machineId = dto.machineId;
         }
         if (dto.changeTypes !== undefined) change.changeTypes = dto.changeTypes;
@@ -1100,15 +1135,19 @@ export class MaintenanceService implements OnModuleInit {
         if (dto.endTime !== undefined) {
             change.endTime = dto.endTime ? new Date(dto.endTime) : null;
         }
+        if (change.endTime && change.endTime <= change.startTime) {
+            throw new BadRequestException('La fecha de fin del cambio debe ser posterior a la fecha de inicio.');
+        }
         if (dto.observation !== undefined) change.observation = dto.observation;
         if (dto.generatedBy !== undefined) change.generatedBy = dto.generatedBy;
 
         await this.changeRepo.save(change);
 
-        // Sync machine status so the live monitor reflects the correct state
-        // after editing a change (e.g. when endTime is set, the change is no longer "active"
-        // and machine.status must reflect the latest maintenance log).
+        // Resincronizar máquina actual y anterior (si cambió de máquina)
         await this.syncMachineStatus(change.machineId);
+        if (oldMachineId !== change.machineId) {
+            await this.syncMachineStatus(oldMachineId);
+        }
 
         return this.changeRepo.findOne({
             where: { id },

@@ -337,34 +337,88 @@ export class ArticulosService {
     async update(id: string, dto: Partial<ArticuloEntity>): Promise<ArticuloEntity> {
         const articulo = await this.findOne(id);
 
-        if (dto.codigo && dto.codigo.trim().toUpperCase() !== articulo.codigo) {
-            const codigoUpper = dto.codigo.trim().toUpperCase();
-            const existing = await this.articuloRepo.findOne({ where: { codigo: codigoUpper } });
-            if (existing && existing.id !== id) {
-                throw new BadRequestException(`Ya existe otro artículo con el código ${codigoUpper}.`);
-            }
-            // Actualizar referencias textuales en estructuras y equivalencias
-            await this.dataSource.query(
-                `UPDATE articulo_estructuras SET "codigoPadre" = $1 WHERE "codigoPadre" = $2`,
-                [codigoUpper, articulo.codigo],
-            );
-            await this.dataSource.query(
-                `UPDATE articulo_estructuras SET "codigoComponente" = $1 WHERE "codigoComponente" = $2`,
-                [codigoUpper, articulo.codigo],
-            );
-            await this.dataSource.query(
-                `UPDATE articulo_item_equivalencias SET "codigoArticulo" = $1 WHERE "codigoArticulo" = $2`,
-                [codigoUpper, articulo.codigo],
-            );
-            articulo.codigo = codigoUpper;
-        }
-
         if (dto.estado) {
             dto.activo = dto.estado === 'DESHABILITADO' ? false : true;
         }
 
-        Object.assign(articulo, dto);
-        return this.articuloRepo.save(articulo);
+        // Bloquear desactivación si tiene stock físico o pedidos de venta abiertos
+        if (dto.activo === false && articulo.activo !== false) {
+            const stockRows = await this.dataSource.query(
+                `SELECT COALESCE(SUM("stockActual"), 0)::numeric AS total
+                 FROM balance_stock_articulos
+                 WHERE "articuloId" = $1 AND "stockActual" > 0.0001`,
+                [id],
+            ).catch(() => []);
+            const stockTotal = Number(stockRows?.[0]?.total || 0);
+            if (stockTotal > 0.0001) {
+                throw new BadRequestException(
+                    `No se puede deshabilitar el artículo "${articulo.codigo}" porque todavía tiene ${stockTotal.toFixed(2)} unidades en stock.`
+                );
+            }
+            const pedidosRows = await this.dataSource.query(
+                `SELECT COUNT(*)::int AS cnt
+                 FROM balance_pedidos_ventas
+                 WHERE ("articuloId" = $1 OR "articuloCodigo" = $2)
+                   AND estado NOT IN ('DESPACHADO', 'CANCELADO')`,
+                [id, articulo.codigo],
+            ).catch(() => []);
+            if (Number(pedidosRows?.[0]?.cnt || 0) > 0) {
+                throw new BadRequestException(
+                    `No se puede deshabilitar el artículo "${articulo.codigo}" porque tiene ${pedidosRows[0].cnt} pedido(s) de venta abierto(s).`
+                );
+            }
+        }
+
+        // Bloquear cambio de unidad de medida si ya tiene movimientos o stock
+        if (dto.unidadMedida && dto.unidadMedida.trim().toUpperCase() !== (articulo.unidadMedida || '').trim().toUpperCase()) {
+            const movRows = await this.dataSource.query(
+                `SELECT COUNT(*)::int AS cnt FROM movimientos_articulos WHERE "articuloId" = $1`,
+                [id],
+            ).catch(() => []);
+            if (Number(movRows?.[0]?.cnt || 0) > 0) {
+                throw new BadRequestException(
+                    `No se puede cambiar la unidad de medida de "${articulo.codigo}" porque ya tiene movimientos de stock registrados.`
+                );
+            }
+        }
+
+        return this.dataSource.transaction(async (manager) => {
+            if (dto.codigo && dto.codigo.trim().toUpperCase() !== articulo.codigo) {
+                const oldCodigo = articulo.codigo;
+                const codigoUpper = dto.codigo.trim().toUpperCase();
+                const existing = await manager.findOne(ArticuloEntity, { where: { codigo: codigoUpper } });
+                if (existing && existing.id !== id) {
+                    throw new BadRequestException(`Ya existe otro artículo con el código ${codigoUpper}.`);
+                }
+                await manager.query(
+                    `UPDATE articulo_estructuras SET "codigoPadre" = $1 WHERE "codigoPadre" = $2`,
+                    [codigoUpper, oldCodigo],
+                );
+                await manager.query(
+                    `UPDATE articulo_estructuras SET "codigoComponente" = $1 WHERE "codigoComponente" = $2`,
+                    [codigoUpper, oldCodigo],
+                );
+                await manager.query(
+                    `UPDATE articulo_item_equivalencias SET "codigoArticulo" = $1 WHERE "codigoArticulo" = $2`,
+                    [codigoUpper, oldCodigo],
+                );
+                // Propagar también a tablas operativas de producción/ventas/alias
+                for (const [table, col] of [
+                    ['programacion_maquinas', 'articulo_codigo'],
+                    ['pedidos_produccion', 'articulo_codigo'],
+                    ['balance_pedidos_ventas', '"articuloCodigo"'],
+                    ['articulo_alias_susana', 'codigo_articulo'],
+                ]) {
+                    await manager.query(`UPDATE ${table} SET ${col} = $1 WHERE ${col} = $2`, [codigoUpper, oldCodigo]).catch(() => {});
+                }
+                dto.codigo = codigoUpper;
+            } else if (dto.codigo) {
+                dto.codigo = dto.codigo.trim().toUpperCase();
+            }
+
+            Object.assign(articulo, dto);
+            return manager.save(ArticuloEntity, articulo);
+        });
     }
 
     /**
@@ -431,7 +485,14 @@ export class ArticulosService {
                             await manager.save(ArticuloEntity, newEntity);
                             creados++;
                         } else {
-                            Object.assign(item, data);
+                            // Preservar curación manual de estado, activo y etapa (especialmente TEJIDO)
+                            item.descripcion = data.descripcion ?? item.descripcion;
+                            item.marca = data.marca ?? item.marca;
+                            item.talle = data.talle ?? item.talle;
+                            item.pesoU = data.pesoU ?? item.pesoU;
+                            if (!item.etapa && data.etapa) {
+                                item.etapa = data.etapa;
+                            }
                             await manager.save(ArticuloEntity, item);
                             actualizados++;
                         }

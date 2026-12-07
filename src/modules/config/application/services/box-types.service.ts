@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { v4 as uuidv4 } from 'uuid';
@@ -60,6 +60,15 @@ export class BoxTypesService {
 
     async remove(id: string): Promise<void> {
         const boxType = await this.findOne(id);
+        const rows = await this.repo.manager.query(
+            `SELECT COUNT(*)::int AS cnt FROM items WHERE "boxTypeId" = $1 AND activo = true`,
+            [id],
+        );
+        if (Number(rows?.[0]?.cnt || 0) > 0) {
+            throw new ConflictException(
+                `No se puede eliminar el tipo de caja "${boxType.nombre}" porque está asignado a ${rows[0].cnt} material(es) activo(s).`
+            );
+        }
         await this.repo.remove(boxType);
     }
 }

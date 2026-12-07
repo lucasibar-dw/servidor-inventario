@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, MoreThanOrEqual } from 'typeorm';
 import { ComboCompraEntity } from '../../infrastructure/persistence/entities/combo-compra.entity';
@@ -19,9 +19,29 @@ export class CombosCompraService {
         private readonly movimientoRepo: Repository<MovimientoEntity>,
     ) { }
 
-    async create(dto: { title: string; supplierId?: string | null; itemIds: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null }): Promise<ComboCompraEntity> {
+    private assertDepotAccess(user: any, depositoId?: string | null): void {
+        if (!user || !depositoId) return;
+        const isAdmin = user?.role?.toUpperCase() === 'ADMIN';
+        if (isAdmin) return;
+        const allowed: string[] = user?.allowedDepotIds || [];
+        if (!allowed.includes(depositoId)) {
+            throw new ForbiddenException('No tenés permisos sobre el depósito de este combo de compra.');
+        }
+    }
+
+    async create(dto: { title: string; supplierId?: string | null; itemIds: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null }, user?: any): Promise<ComboCompraEntity> {
+        if (!dto.title?.trim()) throw new BadRequestException('El título del combo es obligatorio.');
+        if (!Array.isArray(dto.itemIds) || dto.itemIds.length === 0) {
+            throw new BadRequestException('El combo debe incluir al menos un material.');
+        }
+        if (dto.stockMinimo != null && dto.stockMaximo != null && Number(dto.stockMinimo) > Number(dto.stockMaximo)) {
+            throw new BadRequestException('El stock mínimo no puede ser mayor al stock máximo.');
+        }
+        this.assertDepotAccess(user, dto.depositoId);
+
         const combo = this.comboRepo.create({
             ...dto,
+            title: dto.title.trim(),
             isActive: true,
         });
         return this.comboRepo.save(combo);
@@ -57,8 +77,12 @@ export class CombosCompraService {
             let totalConsumed30Days = 0;
 
             if (combo.itemIds && combo.itemIds.length > 0) {
+                const stockWhere: any = { itemId: In(combo.itemIds) };
+                if (combo.depositoId) {
+                    stockWhere.depositoId = combo.depositoId;
+                }
                 const balances = await this.stockRepo.find({
-                    where: { itemId: In(combo.itemIds) }
+                    where: stockWhere
                 });
                 totalStock = balances.reduce((sum, b) => sum + Number(b.qtyPrincipal), 0);
                 totalSecondaryStock = balances.reduce((sum, b) => sum + Number(b.qtySecundaria || 0), 0);
@@ -107,17 +131,22 @@ export class CombosCompraService {
         return result;
     }
 
-    async getBreakdown(id: string): Promise<any> {
+    async getBreakdown(id: string, user?: any): Promise<any> {
         const combo = await this.comboRepo.findOne({
             where: { id },
             relations: ['supplier'],
         });
         if (!combo) throw new NotFoundException('Combo no encontrado');
+        this.assertDepotAccess(user, combo.depositoId);
 
         if (!combo.itemIds || combo.itemIds.length === 0) return [];
 
+        const stockWhere: any = { itemId: In(combo.itemIds) };
+        if (combo.depositoId) {
+            stockWhere.depositoId = combo.depositoId;
+        }
         const balances = await this.stockRepo.find({
-            where: { itemId: In(combo.itemIds) },
+            where: stockWhere,
             relations: ['batch', 'batch.item', 'posicion', 'posicion.depot'],
         });
 
@@ -192,10 +221,26 @@ export class CombosCompraService {
         return Object.values(grouped);
     }
 
-    async update(id: string, dto: { title?: string; itemIds?: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null }): Promise<ComboCompraEntity> {
+    async update(id: string, dto: { title?: string; itemIds?: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null }, user?: any): Promise<ComboCompraEntity> {
         const combo = await this.comboRepo.findOne({ where: { id } });
         if (!combo) throw new NotFoundException('Combo no encontrado');
-        if (dto.title) combo.title = dto.title;
+        this.assertDepotAccess(user, combo.depositoId);
+        if (dto.depositoId !== undefined) {
+            this.assertDepotAccess(user, dto.depositoId);
+        }
+        if (dto.title !== undefined && !dto.title.trim()) {
+            throw new BadRequestException('El título del combo no puede quedar vacío.');
+        }
+        if (dto.itemIds !== undefined && (!Array.isArray(dto.itemIds) || dto.itemIds.length === 0)) {
+            throw new BadRequestException('El combo debe mantener al menos un material.');
+        }
+        const nextMin = dto.stockMinimo !== undefined ? dto.stockMinimo : combo.stockMinimo;
+        const nextMax = dto.stockMaximo !== undefined ? dto.stockMaximo : combo.stockMaximo;
+        if (nextMin != null && nextMax != null && Number(nextMin) > Number(nextMax)) {
+            throw new BadRequestException('El stock mínimo no puede ser mayor al stock máximo.');
+        }
+
+        if (dto.title) combo.title = dto.title.trim();
         if (dto.itemIds) combo.itemIds = dto.itemIds;
         if (dto.depositoId !== undefined) combo.depositoId = dto.depositoId;
         if (dto.stockMinimo !== undefined) combo.stockMinimo = dto.stockMinimo;
@@ -203,7 +248,10 @@ export class CombosCompraService {
         return this.comboRepo.save(combo);
     }
 
-    async delete(id: string): Promise<void> {
+    async delete(id: string, user?: any): Promise<void> {
+        const combo = await this.comboRepo.findOne({ where: { id } });
+        if (!combo) throw new NotFoundException('Combo no encontrado');
+        this.assertDepotAccess(user, combo.depositoId);
         await this.comboRepo.update(id, { isActive: false });
     }
 }

@@ -1,11 +1,13 @@
 import { Controller, Get, Post, Body, Param, Query, Patch, Delete, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../infrastructure/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../infrastructure/auth/decorators/roles.decorator';
 
 import { MaintenanceService } from '../application/maintenance.service';
 import { MachineStatus } from '../domain/entities/machine.entity';
 import { ChangeType } from '../domain/entities/machine-change.entity';
 
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('maintenance')
 export class MaintenanceController {
     constructor(private readonly maintenanceService: MaintenanceService) { }
@@ -125,6 +127,7 @@ export class MaintenanceController {
     }
 
     @Patch('logs/:id')
+    @Roles('ADMIN', 'SUPERVISOR')
     updateLog(
         @Param('id') id: string,
         @Body() dto: { observation?: string; failureType?: string; toStatus?: string; generatedBy?: string; timestamp?: string }
@@ -133,6 +136,7 @@ export class MaintenanceController {
     }
 
     @Delete('logs/:id')
+    @Roles('ADMIN', 'SUPERVISOR')
     deleteLog(@Param('id') id: string) {
         return this.maintenanceService.deleteLog(id);
     }
@@ -204,6 +208,7 @@ export class MaintenanceController {
     }
 
     @Patch('machine-changes/:id')
+    @Roles('ADMIN', 'SUPERVISOR')
     updateMachineChange(
         @Param('id') id: string,
         @Body() dto: {
@@ -219,6 +224,7 @@ export class MaintenanceController {
     }
 
     @Delete('machine-changes/:id')
+    @Roles('ADMIN', 'SUPERVISOR')
     deleteMachineChange(@Param('id') id: string) {
         return this.maintenanceService.deleteMachineChange(id);
     }

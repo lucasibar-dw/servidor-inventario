@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, ILike } from 'typeorm';
 import * as path from 'path';
@@ -106,13 +106,13 @@ export class VentasService {
         const kpiQuery = await this.balanceRepo.createQueryBuilder('p')
             .select('SUM(p.packsPedidas)', 'totalPedidas')
             .addSelect('SUM(p.packsDespachadas)', 'totalDespachadas')
-            .addSelect('SUM(p.packsArmadas)', 'totalArmadas')
+            .addSelect('SUM(GREATEST(0, p.packsArmadas - p.packsDespachadas))', 'totalArmadasPendientes')
             .addSelect('SUM(CASE WHEN p.tieneEstructura = false THEN 1 ELSE 0 END)', 'sinEstructura')
             .getRawOne();
 
         const totalPedidas = Number(kpiQuery?.totalPedidas) || 0;
         const totalDespachadas = Number(kpiQuery?.totalDespachadas) || 0;
-        const totalArmadas = Number(kpiQuery?.totalArmadas) || 0;
+        const totalArmadas = Number(kpiQuery?.totalArmadasPendientes) || 0;
         const totalSinEstructura = Number(kpiQuery?.sinEstructura) || 0;
         const totalEnTransaccional = Math.max(0, totalPedidas - totalDespachadas - totalArmadas);
 
@@ -145,7 +145,24 @@ export class VentasService {
      * Crea un pedido manualmente y verifica si el artículo tiene estructura en Desarrollo
      */
     async crearPedido(dto: CrearPedidoDto) {
-        const artCodigo = dto.articuloCodigo.trim().toUpperCase();
+        const numeroPedido = (dto.numeroPedido || '').trim();
+        const artCodigo = (dto.articuloCodigo || '').trim().toUpperCase();
+        const packsPedidas = Number(dto.packsPedidas) || 0;
+        const paresPorPack = Number(dto.paresPorPack) || 1;
+
+        if (!numeroPedido || !artCodigo) {
+            throw new BadRequestException('El número de pedido y el código de artículo son obligatorios.');
+        }
+        if (packsPedidas <= 0 || paresPorPack <= 0) {
+            throw new BadRequestException('Las packs pedidas y pares por pack deben ser mayores a cero.');
+        }
+
+        const dup = await this.balanceRepo.findOne({
+            where: { numeroPedido, articuloCodigo: artCodigo },
+        });
+        if (dup) {
+            throw new ConflictException(`Ya existe el pedido "${numeroPedido}" para el artículo "${artCodigo}".`);
+        }
 
         // 1. Buscar si el artículo existe en el catálogo maestro
         let articulo = await this.articuloRepo.findOne({
@@ -224,11 +241,33 @@ export class VentasService {
      */
     async registrarAvanceEstadio(pedidoId: string, dto: AvanceEstadioDto) {
         const pedido = await this.obtenerPedidoPorId(pedidoId);
+        if (
+            pedido.estado === EstadoPedidoVenta.DESPACHADO ||
+            pedido.estado === EstadoPedidoVenta.CANCELADO ||
+            pedido.estado === EstadoPedidoVenta.PENDIENTE_ESTRUCTURA
+        ) {
+            throw new BadRequestException(
+                `No se puede registrar avance sobre un pedido en estado "${pedido.estado}".`
+            );
+        }
+
         const cant = Number(dto.cantidadPacks) || 0;
         if (cant <= 0) throw new BadRequestException('La cantidad debe ser mayor a 0');
 
+        const prevEstado = pedido.estado;
         let tipoMov = TipoMovimientoPedidoVenta.AVANCE_TEJIDO;
         let nuevoEstado = pedido.estado;
+
+        const stageRank: Record<string, number> = {
+            [EstadoPedidoVenta.PENDIENTE_ESTRUCTURA]: 0,
+            [EstadoPedidoVenta.CONFIRMADO]: 1,
+            [EstadoPedidoVenta.EN_TEJIDO]: 2,
+            [EstadoPedidoVenta.EN_COSTURA]: 3,
+            [EstadoPedidoVenta.EN_PLANCHA]: 4,
+            [EstadoPedidoVenta.EMPAQUETADO]: 5,
+            [EstadoPedidoVenta.ARMADO_DESPACHO]: 6,
+            [EstadoPedidoVenta.DESPACHADO]: 7,
+        };
 
         switch (dto.estadio) {
             case 'TEJIDO':
@@ -256,25 +295,30 @@ export class VentasService {
                 tipoMov = TipoMovimientoPedidoVenta.ARMADO_DESPACHO;
                 nuevoEstado = EstadoPedidoVenta.ARMADO_DESPACHO;
                 break;
+            default:
+                throw new BadRequestException(`Estadio inválido: ${dto.estadio}`);
         }
 
-        // Recalcular % de completitud ponderado
+        // Recalcular % de completitud ponderado acotando cada estadio a packsPedidas
         const pedidas = Number(pedido.packsPedidas) || 1;
         const avancePonderado = (
-            Number(pedido.packsTejidas) * 0.15 +
-            Number(pedido.packsCocidas) * 0.20 +
-            Number(pedido.packsPlanchadas) * 0.15 +
-            Number(pedido.packsEmpaquetadas) * 0.25 +
-            Number(pedido.packsArmadas) * 0.25
+            Math.min(pedidas, Number(pedido.packsTejidas)) * 0.15 +
+            Math.min(pedidas, Number(pedido.packsCocidas)) * 0.20 +
+            Math.min(pedidas, Number(pedido.packsPlanchadas)) * 0.15 +
+            Math.min(pedidas, Number(pedido.packsEmpaquetadas)) * 0.25 +
+            Math.min(pedidas, Number(pedido.packsArmadas)) * 0.25
         ) / pedidas * 100;
 
         pedido.porcentajeCompleto = Math.min(100, Math.max(0, Math.round(avancePonderado * 10) / 10));
-        pedido.estado = nuevoEstado;
+        // Nunca retroceder el estado si se carga un rezago de un estadio anterior
+        if ((stageRank[nuevoEstado] ?? 0) >= (stageRank[prevEstado] ?? 0)) {
+            pedido.estado = nuevoEstado;
+        }
         pedido.actualizadoEn = new Date();
 
         await this.balanceRepo.save(pedido);
 
-        // Guardar movimiento inmutable en el historial
+        // Guardar movimiento inmutable en el historial (con prevEstado real)
         await this.movimientosRepo.save(
             this.movimientosRepo.create({
                 pedidoId: pedido.id,
@@ -284,7 +328,7 @@ export class VentasService {
                 tipoMovimiento: tipoMov,
                 cantidadPacks: cant,
                 paresEquivalentes: cant * (pedido.paresPorPack || 1),
-                estadioOrigen: pedido.estado,
+                estadioOrigen: prevEstado,
                 estadioDestino: dto.estadio,
                 documentoReferencia: pedido.numeroPedido,
                 usuarioId: dto.usuarioId || null,
@@ -296,52 +340,85 @@ export class VentasService {
     }
 
     /**
-     * Emite un remito de salida, descontando del saldo pendiente y registrando el evento
+     * Emite un remito de salida dentro de una transacción atómica, validando saldo, duplicados y stock físico
      */
     async emitirRemitoSalida(pedidoId: string, dto: EmitirRemitoDto) {
-        const pedido = await this.obtenerPedidoPorId(pedidoId);
         const cant = Number(dto.cantidadPacks) || 0;
         if (cant <= 0) throw new BadRequestException('La cantidad a despachar debe ser mayor a 0');
 
-        const remitoNum = dto.numeroRemito.trim().toUpperCase();
+        const remitoNum = (dto.numeroRemito || '').trim().toUpperCase();
         if (!remitoNum) throw new BadRequestException('El número de remito es obligatorio');
 
-        const prevDespachadas = Number(pedido.packsDespachadas) || 0;
-        const nextDespachadas = prevDespachadas + cant;
-        pedido.packsDespachadas = nextDespachadas;
+        return this.dataSource.transaction(async (manager) => {
+            const pedido = await manager.findOne(BalancePedidoVentaEntity, {
+                where: { id: pedidoId },
+                lock: { mode: 'pessimistic_write' },
+            });
+            if (!pedido) throw new NotFoundException(`Pedido ${pedidoId} no encontrado`);
 
-        // Si se completó el despacho de todas las packs pedidas
-        if (pedido.packsDespachadas >= Number(pedido.packsPedidas)) {
-            pedido.estado = EstadoPedidoVenta.DESPACHADO;
-            pedido.porcentajeCompleto = 100;
-        }
+            if (
+                pedido.estado === EstadoPedidoVenta.DESPACHADO ||
+                pedido.estado === EstadoPedidoVenta.CANCELADO ||
+                pedido.estado === EstadoPedidoVenta.PENDIENTE_ESTRUCTURA
+            ) {
+                throw new BadRequestException(
+                    `No se puede emitir remito de salida para un pedido en estado "${pedido.estado}".`
+                );
+            }
 
-        pedido.actualizadoEn = new Date();
-        await this.balanceRepo.save(pedido);
+            const prevDespachadas = Number(pedido.packsDespachadas) || 0;
+            const saldoPendiente = Number(pedido.packsPedidas) - prevDespachadas;
+            if (cant > saldoPendiente + 0.0001) {
+                throw new BadRequestException(
+                    `La cantidad a despachar (${cant} packs) excede el saldo pendiente del pedido (${saldoPendiente} packs).`
+                );
+            }
 
-        // 1. Guardar en movimientos_pedidos_ventas
-        await this.movimientosRepo.save(
-            this.movimientosRepo.create({
-                pedidoId: pedido.id,
-                numeroPedido: pedido.numeroPedido,
-                articuloId: pedido.articuloId,
-                articuloCodigo: pedido.articuloCodigo,
-                tipoMovimiento: TipoMovimientoPedidoVenta.REMITO_SALIDA,
-                cantidadPacks: cant,
-                paresEquivalentes: cant * (pedido.paresPorPack || 1),
-                estadioOrigen: EstadoPedidoVenta.ARMADO_DESPACHO,
-                estadioDestino: EstadoPedidoVenta.DESPACHADO,
-                documentoReferencia: remitoNum,
-                numeroRemito: remitoNum,
-                usuarioId: dto.usuarioId || null,
-                observaciones: dto.observaciones || `Despacho de ${cant} packs por Remito ${remitoNum} para cliente ${pedido.cliente}`,
-            }),
-        );
+            const dupRemito = await manager.findOne(MovimientoPedidoVentaEntity, {
+                where: {
+                    pedidoId: pedido.id,
+                    tipoMovimiento: TipoMovimientoPedidoVenta.REMITO_SALIDA,
+                    numeroRemito: remitoNum,
+                },
+            });
+            if (dupRemito) {
+                throw new ConflictException(`El remito "${remitoNum}" ya fue registrado anteriormente para este pedido.`);
+            }
 
-        // 2. Si el artículo está registrado en el catálogo maestro, registrar la salida física en movimientos_articulos
-        if (pedido.articuloId) {
-            try {
-                const movFisico = this.dataSource.getRepository(MovimientoArticuloEntity).create({
+            const nextDespachadas = prevDespachadas + cant;
+            pedido.packsDespachadas = nextDespachadas;
+
+            if (pedido.packsDespachadas >= Number(pedido.packsPedidas) - 0.0001) {
+                pedido.estado = EstadoPedidoVenta.DESPACHADO;
+                pedido.porcentajeCompleto = 100;
+            }
+
+            pedido.actualizadoEn = new Date();
+            await manager.save(BalancePedidoVentaEntity, pedido);
+
+            // 1. Guardar en movimientos_pedidos_ventas
+            await manager.save(
+                MovimientoPedidoVentaEntity,
+                manager.create(MovimientoPedidoVentaEntity, {
+                    pedidoId: pedido.id,
+                    numeroPedido: pedido.numeroPedido,
+                    articuloId: pedido.articuloId,
+                    articuloCodigo: pedido.articuloCodigo,
+                    tipoMovimiento: TipoMovimientoPedidoVenta.REMITO_SALIDA,
+                    cantidadPacks: cant,
+                    paresEquivalentes: cant * (pedido.paresPorPack || 1),
+                    estadioOrigen: EstadoPedidoVenta.ARMADO_DESPACHO,
+                    estadioDestino: EstadoPedidoVenta.DESPACHADO,
+                    documentoReferencia: remitoNum,
+                    numeroRemito: remitoNum,
+                    usuarioId: dto.usuarioId || null,
+                    observaciones: dto.observaciones || `Despacho de ${cant} packs por Remito ${remitoNum} para cliente ${pedido.cliente}`,
+                }),
+            );
+
+            // 2. Si el artículo está en catálogo, descontar stock físico en TERMINADO (si falla, revierte toda la transacción)
+            if (pedido.articuloId) {
+                const movFisico = manager.create(MovimientoArticuloEntity, {
                     articuloId: pedido.articuloId,
                     tipo: TipoMovimientoArticulo.SALIDA,
                     deposito: 'TERMINADO',
@@ -351,13 +428,11 @@ export class VentasService {
                     fecha: new Date().toISOString().slice(0, 10),
                     userId: dto.usuarioId || 'VENTAS',
                 });
-                await this.dataSource.getRepository(MovimientoArticuloEntity).save(movFisico);
-            } catch (err: any) {
-                this.logger.warn(`Aviso: No se pudo descontar stock físico en TERMINADO: ${err.message}`);
+                await manager.save(MovimientoArticuloEntity, movFisico);
             }
-        }
 
-        return pedido;
+            return pedido;
+        });
     }
 
     /**
@@ -465,15 +540,14 @@ export class VentasService {
             }
 
             if (existing) {
-                existing.packsPedidas = cantPacks;
+                // No reducir packsPedidas por debajo de lo ya despachado
+                const despachadas = Number(existing.packsDespachadas || 0);
+                existing.packsPedidas = Math.max(cantPacks, despachadas);
                 existing.paresPorPack = u;
                 existing.tieneEstructura = hasBOM;
-                if (!hasBOM && existing.estado !== EstadoPedidoVenta.DESPACHADO) {
+                // Solo pasar a PENDIENTE_ESTRUCTURA si todavía no entró a producción ni fue despachado
+                if (!hasBOM && existing.estado === EstadoPedidoVenta.CONFIRMADO) {
                     existing.estado = EstadoPedidoVenta.PENDIENTE_ESTRUCTURA;
-                }
-                if (remito && !existing.packsDespachadas) {
-                    existing.packsDespachadas = cantPacks;
-                    existing.estado = EstadoPedidoVenta.DESPACHADO;
                 }
                 existing.actualizadoEn = new Date();
                 await this.balanceRepo.save(existing);

@@ -13,8 +13,12 @@ export class CombosCompraController {
     constructor(private readonly combosService: CombosCompraService) { }
 
     @Post()
-    async create(@Body() dto: { title: string; supplierId?: string | null; itemIds: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null }) {
-        return this.combosService.create(dto);
+    @Roles('ADMIN', 'SUPERVISOR')
+    async create(
+        @CurrentUser() user: any,
+        @Body() dto: { title: string; supplierId?: string | null; itemIds: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null },
+    ) {
+        return this.combosService.create(dto, user);
     }
 
     @Get()
@@ -26,18 +30,23 @@ export class CombosCompraController {
     }
 
     @Get(':id/breakdown')
-    async getBreakdown(@Param('id') id: string) {
-        return this.combosService.getBreakdown(id);
+    async getBreakdown(@CurrentUser() user: any, @Param('id') id: string) {
+        return this.combosService.getBreakdown(id, user);
     }
 
     @Patch(':id')
-    async update(@Param('id') id: string, @Body() dto: { title?: string; itemIds?: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null }) {
-        return this.combosService.update(id, dto);
+    @Roles('ADMIN', 'SUPERVISOR')
+    async update(
+        @CurrentUser() user: any,
+        @Param('id') id: string,
+        @Body() dto: { title?: string; itemIds?: string[]; depositoId?: string | null; stockMinimo?: number | null; stockMaximo?: number | null },
+    ) {
+        return this.combosService.update(id, dto, user);
     }
 
     @Delete(':id')
     @Roles('ADMIN', 'SUPERVISOR')
-    async delete(@Param('id') id: string) {
-        return this.combosService.delete(id);
+    async delete(@CurrentUser() user: any, @Param('id') id: string) {
+        return this.combosService.delete(id, user);
     }
 }

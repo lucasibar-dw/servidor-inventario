@@ -14,6 +14,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
+import { Sectors } from '../../../../infrastructure/auth/decorators/sectors.decorator';
 import {
     VentasService,
     FiltrosPedidosDto,
@@ -55,11 +57,15 @@ export class VentasController {
     }
 
     @Post('pedidos')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('VENTAS', 'PRODUCCION')
     async crearPedido(@Body() dto: CrearPedidoDto) {
         return this.ventasService.crearPedido(dto);
     }
 
     @Patch('pedidos/:id/avance')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('VENTAS', 'PRODUCCION')
     async registrarAvanceEstadio(
         @Param('id') id: string,
         @Body() dto: AvanceEstadioDto,
@@ -68,6 +74,8 @@ export class VentasController {
     }
 
     @Patch('pedidos/:id/remito')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('VENTAS', 'DEPOSITO')
     async emitirRemitoSalida(
         @Param('id') id: string,
         @Body() dto: EmitirRemitoDto,
@@ -76,6 +84,8 @@ export class VentasController {
     }
 
     @Post('importar-excel')
+    @Roles('ADMIN', 'SUPERVISOR')
+    @Sectors('VENTAS', 'PRODUCCION')
     @UseInterceptors(
         FileInterceptor('file', {
             storage: memoryStorage(),
@@ -84,9 +94,8 @@ export class VentasController {
     )
     async importarExcel(
         @UploadedFile() file?: Express.Multer.File,
-        @Body('filePath') filePath?: string,
     ) {
-        return this.ventasService.importarDesdeConsolidado(file?.buffer, filePath);
+        return this.ventasService.importarDesdeConsolidado(file?.buffer);
     }
 
     @Get('articulos-sin-estructura')

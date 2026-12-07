@@ -1,4 +1,4 @@
-import { Injectable, Inject, OnModuleInit, UnauthorizedException, ConflictException, NotFoundException } from '@nestjs/common';
+import { Injectable, Inject, OnModuleInit, UnauthorizedException, ConflictException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { IUserRepository } from '../../modules/config/domain/repositories/user.repository.interface';
 import { User, UserRole } from '../../modules/config/domain/entities/user.entity';
@@ -172,10 +172,32 @@ export class AuthService implements OnModuleInit {
         };
     }
 
-    async updateUser(id: string, data: Partial<User> & { password?: string; sectors?: string[] }) {
+    async updateUser(id: string, data: Partial<User> & { password?: string; sectors?: string[] }, actorId?: string) {
         const user = await this.userRepository.findById(id);
         if (!user) {
             throw new NotFoundException('Usuario no encontrado');
+        }
+
+        const nextRole = data.role ?? user.role;
+        const nextActive = data.isActive !== undefined ? data.isActive : user.isActive;
+
+        if (actorId && actorId === id) {
+            if (nextActive === false) {
+                throw new BadRequestException('No podés desactivar tu propia cuenta de usuario.');
+            }
+            if (user.role === UserRole.ADMIN && nextRole !== UserRole.ADMIN) {
+                throw new BadRequestException('No podés quitarte el rol de ADMIN a vos mismo.');
+            }
+        }
+
+        const wasActiveAdmin = user.role === UserRole.ADMIN && user.isActive !== false;
+        const willBeActiveAdmin = nextRole === UserRole.ADMIN && nextActive !== false;
+        if (wasActiveAdmin && !willBeActiveAdmin) {
+            const allUsers = await this.userRepository.findAll();
+            const activeAdmins = allUsers.filter((u) => u.role === UserRole.ADMIN && u.isActive !== false);
+            if (activeAdmins.length <= 1) {
+                throw new BadRequestException('No se puede desactivar ni degradar al último administrador activo del sistema.');
+            }
         }
 
         let hashedPassword = user.passwordHash;
@@ -194,9 +216,9 @@ export class AuthService implements OnModuleInit {
             user.id,
             data.username ?? user.username,
             hashedPassword,
-            data.role ?? user.role,
+            nextRole,
             sectorVal,
-            data.isActive !== undefined ? data.isActive : user.isActive,
+            nextActive,
             data.allowedDepotIds ?? user.allowedDepotIds,
         );
 

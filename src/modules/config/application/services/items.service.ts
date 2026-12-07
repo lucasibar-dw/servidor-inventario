@@ -235,47 +235,10 @@ export class ItemsService {
             // Update only scalar columns from the request. `item` was loaded with
             // its relations, so saving that whole object can persist the old
             // category/supplier relation over a newly supplied foreign-key id.
+            // Nota: no reescribimos retroactivamente remitos ni lotes históricos al cambiar el proveedor habitual.
             await manager.update(ItemEntity, { id }, sanitizedData);
-
-            if (supplierChanged) {
-                const newSupplierId = sanitizedData.supplierId ?? null;
-
-                // 1. Cascading update to all batches for this item
-                await manager.createQueryBuilder()
-                    .update(BatchEntity)
-                    .set({ supplierId: newSupplierId })
-                    .where('itemId = :itemId', { itemId: id })
-                    .execute();
-
-                // 2. Cascading update to stock_balance for this item
-                await manager.createQueryBuilder()
-                    .update(StockBalanceEntity)
-                    .set({ supplierId: newSupplierId })
-                    .where('itemId = :itemId', { itemId: id })
-                    .execute();
-
-                // 3. Cascading update to documents (REMITO_ENTRADA) where this item was entered
-                const movs = await manager.getRepository(MovimientoEntity).find({
-                    where: { itemId: id },
-                    select: ['documentoId'],
-                });
-                const docIds = [...new Set(movs.map(m => m.documentoId).filter((d): d is string => Boolean(d)))];
-                if (docIds.length > 0) {
-                    const docRepo = manager.getRepository(DocumentoEntity);
-                    const docsToUpdate = await docRepo.find({
-                        where: {
-                            id: In(docIds),
-                            tipo: TipoDocumento.REMITO_ENTRADA,
-                        }
-                    });
-                    for (const doc of docsToUpdate) {
-                        if (!doc.partnerId || (oldSupplierId && doc.partnerId === oldSupplierId)) {
-                            doc.partnerId = newSupplierId;
-                            await docRepo.save(doc);
-                        }
-                    }
-                }
-            }
+            void supplierChanged;
+            void oldSupplierId;
         });
 
         return this.findOne(id);
@@ -370,6 +333,18 @@ export class ItemsService {
 
     async remove(id: string): Promise<void> {
         const item = await this.findOne(id);
+        const stockRows = await this.dataSource.query(
+            `SELECT COALESCE(SUM("qtyPrincipal"), 0)::numeric AS total
+             FROM stock_balance
+             WHERE "itemId" = $1 AND ("qtyPrincipal" > 0.0001 OR COALESCE("qtySecundaria", 0) > 0.0001)`,
+            [id],
+        );
+        const total = Number(stockRows?.[0]?.total || 0);
+        if (total > 0.0001) {
+            throw new ConflictException(
+                `No se puede dar de baja el material "${item.descripcion}" porque todavía tiene ${total.toFixed(2)} ${item.unidadPrincipal || 'kg'} en stock.`
+            );
+        }
         item.activo = false;
         await this.repo.save(item);
     }
@@ -498,7 +473,10 @@ export class ItemsService {
     }
 
     async bulkAssignCostByCategory(categoryId: string, costoUnitario: number): Promise<{ updatedCount: number }> {
-        const costVal = Number(costoUnitario) || 0;
+        const costVal = Number(costoUnitario);
+        if (!Number.isFinite(costVal) || costVal < 0) {
+            throw new BadRequestException('El costo unitario debe ser un número válido mayor o igual a cero.');
+        }
         const res = await this.repo.createQueryBuilder()
             .update(ItemEntity)
             .set({ costoUnitario: costVal })

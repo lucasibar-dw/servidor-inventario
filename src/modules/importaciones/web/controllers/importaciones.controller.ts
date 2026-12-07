@@ -9,10 +9,12 @@ import {
     Request,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
 import { ImportacionesService } from '../../application/services/importaciones.service';
 
 @Controller('importaciones')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 export class ImportacionesController {
     constructor(private readonly service: ImportacionesService) {}
 
@@ -39,6 +41,7 @@ export class ImportacionesController {
     }
 
     @Patch('remitos/:id/posiciones/:posicionId/exclusion')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
     togglePosicionExcluida(
         @Param('id') id: string,
         @Param('posicionId') posicionId: string,

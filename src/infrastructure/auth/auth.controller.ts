@@ -45,7 +45,7 @@ export class AuthController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles('ADMIN')
     @Patch('users/:id')
-    async updateUser(@Param('id') id: string, @Body() body: any) {
-        return this.authService.updateUser(id, body);
+    async updateUser(@Param('id') id: string, @Body() body: any, @Request() req: any) {
+        return this.authService.updateUser(id, body, req.user?.id || req.user?.sub);
     }
 }

@@ -1,8 +1,13 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../infrastructure/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../infrastructure/auth/decorators/roles.decorator';
+import { Sectors } from '../../../infrastructure/auth/decorators/sectors.decorator';
 import { FinanceService } from '../application/finance.service';
 
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles('ADMIN', 'SUPERVISOR')
+@Sectors('FINANZAS', 'COMPRAS')
 @Controller('finance')
 export class FinanceController {
     constructor(private readonly financeService: FinanceService) {}

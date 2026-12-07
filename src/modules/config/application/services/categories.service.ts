@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, OnModuleInit, Logger, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ItemCategoryEntity } from '../../infrastructure/persistence/entities/item-category.entity';
@@ -109,6 +109,15 @@ export class CategoriesService implements OnModuleInit {
     }
 
     async remove(id: string) {
+        const rows = await this.repository.manager.query(
+            `SELECT COUNT(*)::int AS cnt FROM items WHERE "categoryId" = $1 AND activo = true`,
+            [id],
+        );
+        if (Number(rows?.[0]?.cnt || 0) > 0) {
+            throw new ConflictException(
+                `No se puede desactivar esta categoría porque tiene ${rows[0].cnt} material(es) activo(s) asignado(s).`
+            );
+        }
         return this.repository.update(id, { activo: false });
     }
 }

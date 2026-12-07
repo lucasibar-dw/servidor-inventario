@@ -1,10 +1,12 @@
 import { Controller, Get, Post, Put, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
 import { PartnersService } from '../../application/services/partners.service';
 import { PartnerOrigen, PartnerType } from '../../infrastructure/persistence/entities/partner.entity';
 
 @Controller('partners')
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 export class PartnersController {
     constructor(private readonly service: PartnersService) { }
 
@@ -19,6 +21,7 @@ export class PartnersController {
     }
 
     @Post()
+    @Roles('ADMIN', 'SUPERVISOR')
     create(@Body() dto: {
         name: string;
         type?: PartnerType;
@@ -32,11 +35,13 @@ export class PartnersController {
     }
 
     @Put(':id')
+    @Roles('ADMIN', 'SUPERVISOR')
     update(@Param('id') id: string, @Body() dto: any) {
         return this.service.update(id, dto);
     }
 
     @Delete(':id')
+    @Roles('ADMIN', 'SUPERVISOR')
     remove(@Param('id') id: string) {
         return this.service.remove(id);
     }

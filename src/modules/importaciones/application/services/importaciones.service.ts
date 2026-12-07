@@ -703,9 +703,16 @@ export class ImportacionesService {
     ): Promise<RemitoImportacionDetalleDto> {
         const doc = await this.docRepo.findOne({
             where: { id: documentoId, tipo: TipoDocumento.REMITO_ENTRADA },
+            relations: ['partner'],
         });
         if (!doc) {
             throw new NotFoundException(`Remito ${documentoId} no encontrado`);
+        }
+        if (doc.status !== DocumentoStatus.ACTIVO) {
+            throw new BadRequestException(`No se pueden modificar exclusiones de un remito en estado "${doc.status}".`);
+        }
+        if (doc.partner && String((doc.partner as any).origen || '').toUpperCase() !== 'TEMPORAL') {
+            throw new BadRequestException('Solo se pueden gestionar exclusiones sobre remitos de proveedores de Importación TEMPORAL.');
         }
 
         const pos = await this.posRepo.findOne({ where: { id: posicionId } });

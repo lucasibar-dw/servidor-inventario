@@ -182,12 +182,32 @@ export class EmployeesService implements OnModuleInit {
 
     async toggleActive(id: string) {
         const emp = await this.findById(id);
+        if (emp.active) {
+            const activeTasks = await this.employeeRepo.manager.query(
+                `SELECT COUNT(*)::int AS cnt FROM tasks WHERE "assignedEmployeeId" = $1 AND status IN ('PENDING', 'IN_PROGRESS')`,
+                [id],
+            ).catch(() => []);
+            if (Number(activeTasks?.[0]?.cnt || 0) > 0) {
+                throw new ConflictException(
+                    `No se puede desactivar a "${emp.fullName || emp.legajo}" porque tiene ${activeTasks[0].cnt} tarea(s) pendiente(s) o en curso asignada(s). Reasignalas primero.`
+                );
+            }
+        }
         emp.active = !emp.active;
         return this.employeeRepo.save(emp);
     }
 
     async delete(id: string) {
         const emp = await this.findById(id);
+        const linkedTasks = await this.employeeRepo.manager.query(
+            `SELECT COUNT(*)::int AS cnt FROM tasks WHERE "assignedEmployeeId" = $1 OR "completedByEmployeeId" = $1`,
+            [id],
+        ).catch(() => []);
+        if (Number(linkedTasks?.[0]?.cnt || 0) > 0) {
+            throw new ConflictException(
+                `No se puede eliminar permanentemente a "${emp.fullName || emp.legajo}" porque tiene ${linkedTasks[0].cnt} tarea(s) en el historial. Desactivalo en su lugar para conservar la trazabilidad.`
+            );
+        }
         return this.employeeRepo.remove(emp);
     }
 

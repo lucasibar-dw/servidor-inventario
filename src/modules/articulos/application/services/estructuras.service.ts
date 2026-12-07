@@ -141,8 +141,8 @@ export class EstructurasService {
         if (padreCod === compCod) {
             throw new NotFoundException('Un artículo no puede ser componente de sí mismo.');
         }
-        if (!Number.isFinite(cant) || cant < 0) {
-            throw new NotFoundException('La cantidad debe ser un número mayor o igual a 0.');
+        if (!Number.isFinite(cant) || cant <= 0) {
+            throw new NotFoundException('La cantidad debe ser un número mayor a 0.');
         }
 
         const [padre, hijo] = await Promise.all([

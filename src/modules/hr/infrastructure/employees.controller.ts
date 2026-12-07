@@ -1,8 +1,10 @@
 import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../infrastructure/auth/guards/jwt-auth.guard';
+import { RolesGuard } from '../../../infrastructure/auth/guards/roles.guard';
+import { Roles } from '../../../infrastructure/auth/decorators/roles.decorator';
 import { EmployeesService } from '../application/employees.service';
 
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('hr/employees')
 export class EmployeesController {
     constructor(private readonly employeesService: EmployeesService) {}
@@ -41,11 +43,13 @@ export class EmployeesController {
     }
 
     @Post()
+    @Roles('ADMIN', 'SUPERVISOR')
     create(@Body() dto: { legajo: string; fullName?: string; primarySectorCode?: string; sector?: string; subSector?: string; active?: boolean; source?: string }) {
         return this.employeesService.create(dto);
     }
 
     @Patch(':id')
+    @Roles('ADMIN', 'SUPERVISOR')
     update(
         @Param('id') id: string,
         @Body() dto: { legajo?: string; fullName?: string; primarySectorCode?: string; sector?: string; subSector?: string; active?: boolean },
@@ -54,11 +58,13 @@ export class EmployeesController {
     }
 
     @Patch(':id/toggle')
+    @Roles('ADMIN', 'SUPERVISOR')
     toggleActive(@Param('id') id: string) {
         return this.employeesService.toggleActive(id);
     }
 
     @Delete(':id')
+    @Roles('ADMIN', 'SUPERVISOR')
     delete(@Param('id') id: string) {
         return this.employeesService.delete(id);
     }
