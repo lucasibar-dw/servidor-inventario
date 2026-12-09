@@ -4,7 +4,8 @@ import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.gu
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
 import { CurrentUser } from '../../../../infrastructure/auth/decorators/current-user.decorator';
 import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
-import { InventoryCheckService } from '../../application/services/inventory-check.service';
+import { InventoryCheckService, ApplyCheckActionDto } from '../../application/services/inventory-check.service';
+import { InventoryCheckDiscrepancy } from '../../infrastructure/persistence/entities/inventory-check.entity';
 
 @ApiTags('Warehouse/InventoryChecks')
 @ApiBearerAuth()
@@ -15,12 +16,27 @@ export class InventoryCheckController {
 
     @Post()
     @Roles('SUPERVISOR', 'ADMIN', 'OPERARIO')
-    @ApiOperation({ summary: 'Create a new inventory check session for a depot or category' })
+    @ApiOperation({ summary: 'Create a new inventory check session for a depot with optional filters' })
     create(
         @CurrentUser() user: { id: string },
-        @Body() body: { depositoId: string; categoryId?: string; forceClosePrevious?: boolean }
+        @Body() body: {
+            depositoId: string;
+            categoryId?: string;
+            supplierId?: string;
+            itemId?: string;
+            forceClosePrevious?: boolean;
+        }
     ) {
-        return this.service.create(body.depositoId, user.id, body.categoryId, Boolean(body.forceClosePrevious));
+        return this.service.create(
+            body.depositoId,
+            user.id,
+            {
+                categoryId: body.categoryId,
+                supplierId: body.supplierId,
+                itemId: body.itemId,
+            },
+            Boolean(body.forceClosePrevious),
+        );
     }
 
     @Get()
@@ -28,11 +44,13 @@ export class InventoryCheckController {
     findAll(
         @Query('depositoId') depositoId?: string,
         @Query('categoryId') categoryId?: string,
+        @Query('supplierId') supplierId?: string,
+        @Query('itemId') itemId?: string,
         @Query('status') status?: string,
         @Query('desde') desde?: string,
         @Query('hasta') hasta?: string,
     ) {
-        return this.service.findAll({ depositoId, categoryId, status, desde, hasta });
+        return this.service.findAll({ depositoId, categoryId, supplierId, itemId, status, desde, hasta });
     }
 
     @Get('analytics')
@@ -49,7 +67,7 @@ export class InventoryCheckController {
 
     @Patch(':id/items/:itemId')
     @Roles('SUPERVISOR', 'ADMIN', 'OPERARIO')
-    @ApiOperation({ summary: 'Update a specific item tag and observations' })
+    @ApiOperation({ summary: 'Update a specific item tag, observations and discrepancy data' })
     updateItem(
         @Param('id') checkId: string,
         @Param('itemId') itemId: string,
@@ -59,6 +77,7 @@ export class InventoryCheckController {
             notaLibre?: string | null;
             realQtyPrincipal?: number | null;
             realQtySecundaria?: number | null;
+            discrepancyData?: InventoryCheckDiscrepancy | null;
         }
     ) {
         return this.service.updateItem(checkId, itemId, body);
@@ -69,6 +88,17 @@ export class InventoryCheckController {
     @ApiOperation({ summary: 'Mark an inventory check as completed' })
     complete(@Param('id') id: string) {
         return this.service.complete(id);
+    }
+
+    @Post(':id/apply-changes')
+    @Roles('SUPERVISOR', 'ADMIN', 'OPERARIO')
+    @ApiOperation({ summary: 'Apply explicitly selected stock adjustments and transfers from an inventory check' })
+    applyChanges(
+        @Param('id') id: string,
+        @CurrentUser() user: any,
+        @Body() body: { actions: ApplyCheckActionDto[] },
+    ) {
+        return this.service.applyChanges(id, user, body.actions || []);
     }
 
     @Get(':id/report')
