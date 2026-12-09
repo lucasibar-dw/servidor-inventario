@@ -100,10 +100,12 @@ export class MovimientosArticulosService {
             throw new NotFoundException(`El artículo indicado no existe.`);
         }
         const isAnulacion = [
-            TipoMovimientoArticulo.ANULACION_INGRESO,
+            TipoMovimientoArticulo.ANULACION_ENTRADA,
             TipoMovimientoArticulo.ANULACION_SALIDA,
             TipoMovimientoArticulo.ANULACION_AJUSTE_SUMA,
             TipoMovimientoArticulo.ANULACION_AJUSTE_RESTA,
+            TipoMovimientoArticulo.ANULACION_SACADA_SEGUNDA,
+            TipoMovimientoArticulo.ANULACION_RECHAZO,
         ].includes(dto.tipo);
         if (!articulo.activo && !isAnulacion) {
             throw new BadRequestException(`El artículo ${articulo.codigo} está inactivo.`);
