@@ -40,6 +40,9 @@ export class QualityLotsService implements OnModuleInit {
                 ALTER TABLE batches
                 ADD COLUMN IF NOT EXISTS "qualityChecks" JSONB DEFAULT NULL;
 
+                ALTER TABLE batches
+                ADD COLUMN IF NOT EXISTS "consumptionOrder" INT DEFAULT NULL;
+
                 CREATE TABLE IF NOT EXISTS quality_test_templates (
                     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                     "categoryId" UUID NOT NULL REFERENCES item_categories(id) ON DELETE CASCADE,
@@ -699,5 +702,246 @@ export class QualityLotsService implements OnModuleInit {
         tpl.activo = false;
         await this.templateRepo.save(tpl);
         return { deleted: true, id };
+    }
+
+    private extractContainerNumber(numero?: string | null): string | null {
+        const cleaned = (numero || '').trim();
+        const match = cleaned.match(/(\d{4}[A-Za-z])$/);
+        return match ? match[1].toUpperCase() : null;
+    }
+
+    async getCottonContainers(
+        filters: { color?: 'ALL' | 'BLANCO' | 'NEGRO'; q?: string; depositoId?: string },
+        user?: any,
+    ) {
+        const { isAdmin, allowedDepotIds } = this.getUserDepotScope(user);
+        if (!isAdmin && allowedDepotIds.length === 0) {
+            return [];
+        }
+
+        const params: any[] = [];
+        let whereExtra = '';
+
+        if (filters.depositoId) {
+            params.push(filters.depositoId);
+            whereExtra += ` AND sb."depositoId" = $${params.length}`;
+        } else if (!isAdmin && allowedDepotIds.length > 0) {
+            params.push(allowedDepotIds);
+            whereExtra += ` AND sb."depositoId" = ANY($${params.length}::uuid[])`;
+        }
+
+        const rawRows: any[] = await this.dataSource.query(
+            `
+            SELECT DISTINCT ON (sb.id, d.id)
+                sb.id AS "stockBalanceId",
+                sb."depositoId",
+                dep.nombre AS "depotName",
+                sb."posicionId",
+                pos.codigo AS "positionCode",
+                pos.categoria AS "positionCategory",
+                sb."qtyPrincipal",
+                sb."qtySecundaria",
+                b.id AS "batchId",
+                b."lotNumber",
+                b."consumptionOrder",
+                b."qualityStatus",
+                b."inspectionStatus",
+                b.observaciones AS "batchObservaciones",
+                b."createdAt" AS "batchCreatedAt",
+                i.id AS "itemId",
+                i."codigoInterno",
+                i.descripcion AS "itemDescription",
+                i."unidadPrincipal",
+                i."unidadSecundaria",
+                i.tono AS "itemTono",
+                ic.nombre AS "categoryName",
+                d.id AS "documentoId",
+                d.numero AS "remitoNumero",
+                TO_CHAR(d.fecha, 'YYYY-MM-DD') AS "remitoFecha",
+                p.id AS "supplierId",
+                p.name AS "supplierName"
+            FROM public.stock_balance sb
+            INNER JOIN public.batches b ON b.id = sb."lotId"
+            INNER JOIN public.items i ON i.id = sb."itemId"
+            LEFT JOIN public.item_categories ic ON ic.id = i."categoryId"
+            INNER JOIN public.positions pos ON pos.id = sb."posicionId"
+            INNER JOIN public.depots dep ON dep.id = sb."depositoId"
+            INNER JOIN public.movimientos m
+                ON m."lotId" = b.id
+                AND m."itemId" = sb."itemId"
+                AND m.tipo = 'REMITO_ENTRADA'
+                AND m.status = 'ACTIVO'
+            INNER JOIN public.documentos d
+                ON d.id = m."documentoId"
+                AND d.tipo = 'REMITO_ENTRADA'
+                AND d.status = 'ACTIVO'
+            INNER JOIN public.partners p
+                ON p.id = d."partnerId"
+                AND p.origen = 'TEMPORAL'
+            WHERE sb."qtyPrincipal" > 0
+              AND (
+                UPPER(COALESCE(ic.nombre, '')) IN ('ALGODON-BLANCO', 'ALGODON-NEGRO')
+                OR (
+                    UPPER(COALESCE(ic.nombre, '')) = 'ALGODON'
+                    AND (
+                        i.descripcion ILIKE '%blanco%'
+                        OR i.descripcion ILIKE '%negro%'
+                        OR i.tono IN ('BLANCO', 'NEGRO')
+                    )
+                )
+              )
+              ${whereExtra}
+            ORDER BY sb.id, d.id, d.fecha ASC
+            `,
+            params,
+        );
+
+        const containersMap = new Map<string, any>();
+
+        for (const row of rawRows) {
+            const catUpper = String(row.categoryName || '').toUpperCase();
+            const descLower = String(row.itemDescription || '').toLowerCase();
+            const tonoUpper = String(row.itemTono || '').toUpperCase();
+
+            let color: 'BLANCO' | 'NEGRO' | null = null;
+            if (catUpper === 'ALGODON-BLANCO' || tonoUpper === 'BLANCO' || descLower.includes('blanco')) {
+                color = 'BLANCO';
+            } else if (catUpper === 'ALGODON-NEGRO' || tonoUpper === 'NEGRO' || descLower.includes('negro')) {
+                color = 'NEGRO';
+            }
+            if (!color) continue;
+            if (filters.color && filters.color !== 'ALL' && color !== filters.color) continue;
+
+            const containerNumber = this.extractContainerNumber(row.remitoNumero);
+            if (!containerNumber) continue;
+
+            const containerKey = `${row.documentoId}::${color}`;
+            let container = containersMap.get(containerKey);
+            if (!container) {
+                container = {
+                    key: containerKey,
+                    documentoId: row.documentoId,
+                    containerNumber,
+                    remitoNumero: row.remitoNumero,
+                    remitoFecha: row.remitoFecha,
+                    supplierId: row.supplierId,
+                    supplierName: row.supplierName,
+                    color,
+                    totalKilos: 0,
+                    totalUnits: 0,
+                    batchesMap: new Map<string, any>(),
+                };
+                containersMap.set(containerKey, container);
+            }
+
+            const kilos = Number(row.qtyPrincipal || 0);
+            const units = Number(row.qtySecundaria || 0);
+            container.totalKilos += kilos;
+            container.totalUnits += units;
+
+            let batchEntry = container.batchesMap.get(row.batchId);
+            if (!batchEntry) {
+                batchEntry = {
+                    batchId: row.batchId,
+                    lotNumber: row.lotNumber,
+                    itemId: row.itemId,
+                    itemCode: row.codigoInterno,
+                    itemDescription: row.itemDescription,
+                    unidadPrincipal: row.unidadPrincipal || 'kg',
+                    unidadSecundaria: row.unidadSecundaria || 'un',
+                    consumptionOrder: row.consumptionOrder !== null && row.consumptionOrder !== undefined ? Number(row.consumptionOrder) : null,
+                    qualityStatus: row.qualityStatus,
+                    inspectionStatus: row.inspectionStatus,
+                    observaciones: row.batchObservaciones || null,
+                    totalKilos: 0,
+                    totalUnits: 0,
+                    positions: [],
+                };
+                container.batchesMap.set(row.batchId, batchEntry);
+            }
+
+            batchEntry.totalKilos += kilos;
+            batchEntry.totalUnits += units;
+            batchEntry.positions.push({
+                positionId: row.posicionId,
+                positionCode: row.positionCode,
+                positionCategory: row.positionCategory,
+                depotId: row.depositoId,
+                depotName: row.depotName,
+                kilos,
+                units,
+            });
+        }
+
+        const qNorm = (filters.q || '').trim().toLowerCase();
+
+        const containers = Array.from(containersMap.values())
+            .map((c) => {
+                const batches = Array.from(c.batchesMap.values()).sort((a: any, b: any) => {
+                    const ordA = a.consumptionOrder ?? Number.MAX_SAFE_INTEGER;
+                    const ordB = b.consumptionOrder ?? Number.MAX_SAFE_INTEGER;
+                    if (ordA !== ordB) return ordA - ordB;
+                    return String(a.lotNumber || '').localeCompare(String(b.lotNumber || ''), undefined, { numeric: true });
+                });
+                const { batchesMap, ...rest } = c;
+                return {
+                    ...rest,
+                    totalKilos: Math.round(rest.totalKilos * 1000) / 1000,
+                    totalUnits: Math.round(rest.totalUnits * 1000) / 1000,
+                    batchesCount: batches.length,
+                    batches,
+                };
+            })
+            .filter((c) => {
+                if (!qNorm) return true;
+                const haystack = [
+                    c.containerNumber,
+                    c.remitoNumero,
+                    c.supplierName,
+                    c.color,
+                    ...c.batches.flatMap((b: any) => [
+                        b.lotNumber,
+                        b.itemCode,
+                        b.itemDescription,
+                        ...b.positions.map((p: any) => p.positionCode),
+                    ]),
+                ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .toLowerCase();
+                return qNorm.split(/\s+/).every((token) => haystack.includes(token));
+            })
+            .sort((a, b) => {
+                if (a.remitoFecha !== b.remitoFecha) return String(a.remitoFecha).localeCompare(String(b.remitoFecha));
+                return String(a.containerNumber).localeCompare(String(b.containerNumber), undefined, { numeric: true });
+            });
+
+        // Asignar posición FIFO por color (1° Contenedor Blanco, 2° Contenedor Blanco, etc.)
+        const fifoCounter: Record<string, number> = { BLANCO: 0, NEGRO: 0 };
+        return containers.map((c) => {
+            fifoCounter[c.color] = (fifoCounter[c.color] || 0) + 1;
+            return {
+                ...c,
+                fifoRank: fifoCounter[c.color],
+            };
+        });
+    }
+
+    async updateConsumptionOrder(items: Array<{ batchId: string; consumptionOrder: number | null }>) {
+        if (!Array.isArray(items) || items.length === 0) {
+            throw new BadRequestException('Debe enviar al menos una partida para ordenar.');
+        }
+
+        await this.dataSource.transaction(async (manager) => {
+            for (const item of items) {
+                if (!item.batchId) continue;
+                const orderVal = item.consumptionOrder === null || item.consumptionOrder === undefined
+                    ? null
+                    : Number(item.consumptionOrder);
+                await manager.update(BatchEntity, { id: item.batchId }, { consumptionOrder: orderVal });
+            }
+        });
+
+        return { updated: items.length };
     }
 }

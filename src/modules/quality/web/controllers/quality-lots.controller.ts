@@ -77,6 +77,25 @@ export class QualityLotsController {
         return this.service.deleteTemplate(id);
     }
 
+    @Get('cotton-containers')
+    getCottonContainers(
+        @Request() request: any,
+        @Query('color') color?: 'ALL' | 'BLANCO' | 'NEGRO',
+        @Query('q') q?: string,
+        @Query('depositoId') depositoId?: string,
+    ) {
+        return this.service.getCottonContainers({ color: color || 'ALL', q, depositoId }, request.user);
+    }
+
+    @Patch('consumption-order')
+    @Roles('ADMIN', 'SUPERVISOR', 'OPERARIO')
+    @Sectors('CALIDAD')
+    updateConsumptionOrder(
+        @Body() body: { items: Array<{ batchId: string; consumptionOrder: number | null }> },
+    ) {
+        return this.service.updateConsumptionOrder(body?.items || []);
+    }
+
     @Get()
     findAll(
         @Request() request: any,

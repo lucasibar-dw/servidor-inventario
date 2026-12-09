@@ -84,4 +84,8 @@ export class BatchEntity {
 
     @Column({ type: 'jsonb', nullable: true })
     qualityChecks: BatchQualityCheckItem[] | null;
+
+    /** Orden de consumo definido por Calidad dentro de un contenedor (1 = primero en consumirse) */
+    @Column({ type: 'int', nullable: true })
+    consumptionOrder: number | null;
 }

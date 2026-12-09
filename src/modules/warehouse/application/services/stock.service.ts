@@ -78,7 +78,7 @@ export class StockService {
             const tokens = filters.q.trim().split(/\s+/);
             tokens.forEach((token, index) => {
                 qb = qb.andWhere(
-                    `(item.descripcion ILIKE :q${index} OR item.codigoInterno ILIKE :q${index} OR category.nombre ILIKE :q${index} OR supplier.name ILIKE :q${index} OR pos.codigo ILIKE :q${index} OR batch.lotNumber ILIKE :q${index})`,
+                    `(item.descripcion ILIKE :q${index} OR item.codigoInterno ILIKE :q${index} OR category.nombre ILIKE :q${index} OR supplier.name ILIKE :q${index} OR pos.codigo ILIKE :q${index} OR batch.lotNumber ILIKE :q${index} OR EXISTS (SELECT 1 FROM movimientos m_cont INNER JOIN documentos d_cont ON d_cont.id = m_cont."documentoId" INNER JOIN partners p_cont ON p_cont.id = d_cont."partnerId" WHERE m_cont."lotId" = sb."lotId" AND m_cont."itemId" = sb."itemId" AND m_cont.tipo = 'REMITO_ENTRADA' AND m_cont.status = 'ACTIVO' AND d_cont.tipo = 'REMITO_ENTRADA' AND d_cont.status = 'ACTIVO' AND p_cont.origen = 'TEMPORAL' AND RIGHT(TRIM(d_cont.numero), 5) ILIKE :q${index}))`,
                     { [`q${index}`]: `%${token}%` }
                 );
             });
@@ -103,7 +103,80 @@ export class StockService {
         if (filters.includeRemitoInfo) {
             return this.enrichWithRemitoAndImportaciones(rows);
         }
-        return rows;
+        return this.enrichWithContainerInfo(rows);
+    }
+
+    private extractContainerNumber(numero?: string | null): string | null {
+        const cleaned = (numero || '').trim();
+        const match = cleaned.match(/(\d{4}[A-Za-z])$/);
+        return match ? match[1].toUpperCase() : null;
+    }
+
+    private formatDateOnly(val?: Date | string | null): string | null {
+        if (!val) return null;
+        if (typeof val === 'string') return val.slice(0, 10);
+        return val.toISOString().slice(0, 10);
+    }
+
+    private async enrichWithContainerInfo(rows: StockBalanceEntity[]): Promise<any[]> {
+        if (rows.length === 0) return [];
+
+        const temporalLotIds = Array.from(
+            new Set(
+                rows
+                    .filter((r) => r.lotId && r.batch?.supplier?.origen === PartnerOrigen.TEMPORAL)
+                    .map((r) => r.lotId as string),
+            ),
+        );
+
+        if (temporalLotIds.length === 0) {
+            return rows.map((row) => ({
+                ...row,
+                containerNumber: null,
+                remitoFecha: null,
+            }));
+        }
+
+        const movs = await this.movRepo
+            .createQueryBuilder('mov')
+            .innerJoinAndSelect('mov.documento', 'doc')
+            .leftJoinAndSelect('doc.partner', 'partner')
+            .where('mov.tipo = :tipo', { tipo: TipoMovimiento.REMITO_ENTRADA })
+            .andWhere('mov.status = :movStatus', { movStatus: MovimientoStatus.ACTIVO })
+            .andWhere('doc.tipo = :docTipo', { docTipo: TipoDocumento.REMITO_ENTRADA })
+            .andWhere('doc.status = :docStatus', { docStatus: DocumentoStatus.ACTIVO })
+            .andWhere('partner.origen = :origen', { origen: PartnerOrigen.TEMPORAL })
+            .andWhere('mov.lotId IN (:...lotIds)', { lotIds: temporalLotIds })
+            .orderBy('doc.fecha', 'ASC')
+            .addOrderBy('doc.createdAt', 'ASC')
+            .getMany();
+
+        const docsByKey = new Map<string, DocumentoEntity[]>();
+        for (const mov of movs) {
+            if (!mov.documento) continue;
+            const key = `${mov.itemId}::${mov.lotId}`;
+            const list = docsByKey.get(key) || [];
+            if (!list.some((d) => d.id === mov.documento!.id)) {
+                list.push(mov.documento);
+            }
+            docsByKey.set(key, list);
+        }
+
+        return rows.map((row) => {
+            if (!row.lotId || row.batch?.supplier?.origen !== PartnerOrigen.TEMPORAL) {
+                return { ...row, containerNumber: null, remitoFecha: null };
+            }
+            const docs = docsByKey.get(`${row.itemId}::${row.lotId}`) || [];
+            const containers = Array.from(
+                new Set(docs.map((d) => this.extractContainerNumber(d.numero)).filter((c): c is string => Boolean(c))),
+            );
+            const firstDoc = docs[0] || null;
+            return {
+                ...row,
+                containerNumber: containers.length > 0 ? containers.join(', ') : null,
+                remitoFecha: firstDoc ? this.formatDateOnly(firstDoc.fecha) : null,
+            };
+        });
     }
 
     private async enrichWithRemitoAndImportaciones(rows: StockBalanceEntity[]): Promise<any[]> {
@@ -195,11 +268,21 @@ export class StockService {
             const visibleEnImportaciones = temporalDocs.some(
                 (doc) => !excludedDocPosSet.has(`${doc.id}::${row.posicionId}`)
             );
+            const containers = Array.from(
+                new Set(
+                    temporalDocs
+                        .map((d) => this.extractContainerNumber(d.numero))
+                        .filter((c): c is string => Boolean(c)),
+                ),
+            );
+            const oldestTemporalDoc = temporalDocs.length > 0 ? temporalDocs[temporalDocs.length - 1] : null;
 
             return {
                 ...row,
                 remitoNumero,
                 visibleEnImportaciones,
+                containerNumber: containers.length > 0 ? containers.join(', ') : null,
+                remitoFecha: oldestTemporalDoc ? this.formatDateOnly(oldestTemporalDoc.fecha) : null,
             };
         });
     }
