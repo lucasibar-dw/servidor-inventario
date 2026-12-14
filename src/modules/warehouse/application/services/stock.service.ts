@@ -65,6 +65,7 @@ export class StockService {
             .leftJoinAndSelect('batch.item', 'item')
             .leftJoinAndSelect('item.category', 'category')
             .leftJoinAndSelect('batch.supplier', 'supplier')
+            .leftJoinAndSelect('item.supplier', 'itemSupplier')
             .where('sb.qtyPrincipal > 0');
 
         if (filters.depotId) qb = qb.andWhere('sb.depositoId = :depotId', { depotId: filters.depotId });
@@ -75,10 +76,17 @@ export class StockService {
         if (filters.categoryId) qb = qb.andWhere('item.categoryId = :categoryId', { categoryId: filters.categoryId });
         if (filters.lotNumber) qb = qb.andWhere('batch.lotNumber ILIKE :lot', { lot: `%${filters.lotNumber}%` });
         if (filters.q) {
-            const tokens = filters.q.trim().split(/\s+/);
+            const normCol = (col: string) =>
+                `translate(COALESCE(${col}, ''), 'áéíóúÁÉÍÓÚüÜñÑ', 'aeiouAEIOUuUnN')`;
+            const tokens = filters.q
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .trim()
+                .split(/\s+/)
+                .filter(Boolean);
             tokens.forEach((token, index) => {
                 qb = qb.andWhere(
-                    `(item.descripcion ILIKE :q${index} OR item.codigoInterno ILIKE :q${index} OR category.nombre ILIKE :q${index} OR supplier.name ILIKE :q${index} OR pos.codigo ILIKE :q${index} OR batch.lotNumber ILIKE :q${index} OR EXISTS (SELECT 1 FROM movimientos m_cont INNER JOIN documentos d_cont ON d_cont.id = m_cont."documentoId" INNER JOIN partners p_cont ON p_cont.id = d_cont."partnerId" WHERE m_cont."lotId" = sb."lotId" AND m_cont."itemId" = sb."itemId" AND m_cont.tipo = 'REMITO_ENTRADA' AND m_cont.status = 'ACTIVO' AND d_cont.tipo = 'REMITO_ENTRADA' AND d_cont.status = 'ACTIVO' AND p_cont.origen = 'TEMPORAL' AND RIGHT(TRIM(d_cont.numero), 5) ILIKE :q${index}))`,
+                    `(${normCol('item.descripcion')} ILIKE :q${index} OR ${normCol('item.codigoInterno')} ILIKE :q${index} OR ${normCol('category.nombre')} ILIKE :q${index} OR ${normCol('supplier.name')} ILIKE :q${index} OR ${normCol('itemSupplier.name')} ILIKE :q${index} OR ${normCol('pos.codigo')} ILIKE :q${index} OR ${normCol('batch.lotNumber')} ILIKE :q${index} OR EXISTS (SELECT 1 FROM movimientos m_cont INNER JOIN documentos d_cont ON d_cont.id = m_cont."documentoId" INNER JOIN partners p_cont ON p_cont.id = d_cont."partnerId" WHERE m_cont."lotId" = sb."lotId" AND m_cont."itemId" = sb."itemId" AND m_cont.tipo = 'REMITO_ENTRADA' AND m_cont.status = 'ACTIVO' AND d_cont.tipo = 'REMITO_ENTRADA' AND d_cont.status = 'ACTIVO' AND p_cont.origen = 'TEMPORAL' AND RIGHT(TRIM(d_cont.numero), 5) ILIKE :q${index}))`,
                     { [`q${index}`]: `%${token}%` }
                 );
             });
