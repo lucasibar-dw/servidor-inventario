@@ -21,6 +21,7 @@ export class TypeOrmUserRepository implements IUserRepository {
         entity.sector = user.sector;
         entity.isActive = user.isActive;
         entity.allowedDepotIds = user.allowedDepotIds;
+        entity.defaultRoute = user.defaultRoute ?? null;
 
         const saved = await this.repository.save(entity);
         return this.toDomain(saved);
@@ -50,6 +51,7 @@ export class TypeOrmUserRepository implements IUserRepository {
             entity.sector || null,
             entity.isActive,
             entity.allowedDepotIds || [],
+            entity.defaultRoute || null,
         );
     }
 }

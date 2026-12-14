@@ -22,4 +22,7 @@ export class UserEntity {
 
     @Column({ default: true })
     isActive: boolean;
+
+    @Column({ type: 'varchar', nullable: true })
+    defaultRoute: string | null;
 }

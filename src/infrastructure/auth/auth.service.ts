@@ -101,6 +101,26 @@ export class AuthService implements OnModuleInit {
         return sector.split(/[,;|]/).map(s => s.trim().toUpperCase()).filter(Boolean);
     }
 
+    private normalizeDefaultRoute(route?: string | null): string | null {
+        if (route === undefined || route === null) return null;
+        if (typeof route !== 'string') {
+            throw new BadRequestException('La ruta de inicio configurada no es válida.');
+        }
+        const trimmed = route.trim();
+        if (!trimmed) return null;
+        if (
+            !trimmed.startsWith('/') ||
+            trimmed.startsWith('//') ||
+            trimmed === '/' ||
+            trimmed === '/login' ||
+            /\s/.test(trimmed) ||
+            trimmed.length > 150
+        ) {
+            throw new BadRequestException('La ruta de inicio debe ser una ruta interna válida (ej. /deposito/centro-comando).');
+        }
+        return trimmed;
+    }
+
     async login(user: User) {
         const sectors = this.extractSectors(user.sector);
         const payload = { 
@@ -120,6 +140,7 @@ export class AuthService implements OnModuleInit {
                 sector: user.sector,
                 sectors,
                 allowedDepotIds: user.allowedDepotIds,
+                defaultRoute: user.defaultRoute || null,
             },
         };
     }
@@ -141,7 +162,8 @@ export class AuthService implements OnModuleInit {
         role: UserRole; 
         sector?: string | null; 
         sectors?: string[];
-        allowedDepotIds?: string[] 
+        allowedDepotIds?: string[];
+        defaultRoute?: string | null;
     }) {
         const existing = await this.userRepository.findByUsername(data.username);
         if (existing) {
@@ -153,6 +175,7 @@ export class AuthService implements OnModuleInit {
             sectorVal = data.sectors.join(',');
         }
 
+        const defaultRoute = this.normalizeDefaultRoute(data.defaultRoute);
         const hashedPassword = await bcrypt.hash(data.password || '123456', 10);
         const newUser = new User(
             uuidv4(),
@@ -162,6 +185,7 @@ export class AuthService implements OnModuleInit {
             sectorVal,
             true,
             data.allowedDepotIds || [],
+            defaultRoute,
         );
 
         const saved = await this.userRepository.save(newUser);
@@ -212,6 +236,11 @@ export class AuthService implements OnModuleInit {
             sectorVal = data.sector;
         }
 
+        const nextDefaultRoute =
+            data.defaultRoute !== undefined
+                ? this.normalizeDefaultRoute(data.defaultRoute)
+                : user.defaultRoute;
+
         const updatedUser = new User(
             user.id,
             data.username ?? user.username,
@@ -220,6 +249,7 @@ export class AuthService implements OnModuleInit {
             sectorVal,
             nextActive,
             data.allowedDepotIds ?? user.allowedDepotIds,
+            nextDefaultRoute,
         );
 
         const saved = await this.userRepository.save(updatedUser);

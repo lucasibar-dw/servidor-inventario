@@ -34,6 +34,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
             sector,
             sectors,
             allowedDepotIds: user.allowedDepotIds || [],
+            defaultRoute: user.defaultRoute || null,
         };
     }
 }

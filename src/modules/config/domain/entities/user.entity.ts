@@ -27,5 +27,6 @@ export class User {
         public readonly sector: string | null,
         public readonly isActive: boolean,
         public readonly allowedDepotIds: string[] = [],
+        public readonly defaultRoute: string | null = null,
     ) { }
 }
