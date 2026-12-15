@@ -24,6 +24,8 @@ export class InventoryCheckController {
             categoryId?: string;
             supplierId?: string;
             itemId?: string;
+            titulo?: string;
+            observaciones?: string;
             forceClosePrevious?: boolean;
         }
     ) {
@@ -34,6 +36,8 @@ export class InventoryCheckController {
                 categoryId: body.categoryId,
                 supplierId: body.supplierId,
                 itemId: body.itemId,
+                titulo: body.titulo,
+                observaciones: body.observaciones,
             },
             Boolean(body.forceClosePrevious),
         );
@@ -85,9 +89,12 @@ export class InventoryCheckController {
 
     @Patch(':id/complete')
     @Roles('SUPERVISOR', 'ADMIN', 'OPERARIO')
-    @ApiOperation({ summary: 'Mark an inventory check as completed' })
-    complete(@Param('id') id: string) {
-        return this.service.complete(id);
+    @ApiOperation({ summary: 'Mark an inventory check as completed and compact non-issue rows' })
+    complete(
+        @Param('id') id: string,
+        @Body() body?: { titulo?: string | null; observaciones?: string | null },
+    ) {
+        return this.service.complete(id, body);
     }
 
     @Post(':id/apply-changes')

@@ -76,6 +76,36 @@ export class InventoryCheckEntity {
     @Column({ type: 'text', nullable: true })
     observaciones: string | null;
 
+    @Column({ type: 'varchar', length: 200, nullable: true })
+    titulo: string | null;
+
+    @Column({ name: 'totalPositions', type: 'int', default: 0 })
+    totalPositions: number;
+
+    @Column({ name: 'checkedPositions', type: 'int', default: 0 })
+    checkedPositions: number;
+
+    @Column({ name: 'correctCount', type: 'int', default: 0 })
+    correctCount: number;
+
+    @Column({ name: 'toCheckCount', type: 'int', default: 0 })
+    toCheckCount: number;
+
+    @Column({ name: 'incorrectCount', type: 'int', default: 0 })
+    incorrectCount: number;
+
+    @Column({ name: 'pendingCount', type: 'int', default: 0 })
+    pendingCount: number;
+
+    @Column({ name: 'completionPct', type: 'int', default: 0 })
+    completionPct: number;
+
+    @Column({ name: 'accuracyPct', type: 'int', default: 0 })
+    accuracyPct: number;
+
+    @Column({ name: 'summaryData', type: 'jsonb', nullable: true })
+    summaryData: Record<string, any> | null;
+
     @OneToMany(() => InventoryCheckItemEntity, item => item.check, { cascade: true })
     items: InventoryCheckItemEntity[];
 }

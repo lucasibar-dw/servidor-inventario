@@ -1,7 +1,11 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, IsNull } from 'typeorm';
-import { InventoryCheckEntity, InventoryCheckItemEntity, InventoryCheckDiscrepancy } from '../../infrastructure/persistence/entities/inventory-check.entity';
+import {
+    InventoryCheckEntity,
+    InventoryCheckItemEntity,
+    InventoryCheckDiscrepancy,
+} from '../../infrastructure/persistence/entities/inventory-check.entity';
 import { PositionEntity } from '../../infrastructure/persistence/entities/depot.entity';
 import { StockBalanceEntity } from '../../infrastructure/persistence/entities/stock-balance.entity';
 import { StockService } from './stock.service';
@@ -10,6 +14,8 @@ export interface CreateInventoryCheckFilters {
     categoryId?: string;
     supplierId?: string;
     itemId?: string;
+    titulo?: string;
+    observaciones?: string;
 }
 
 export interface ApplyCheckActionDto {
@@ -22,6 +28,32 @@ export interface ApplyCheckActionDto {
     targetPositionId?: string | null;
     nota?: string | null;
 }
+
+interface ComputedCheckSummary {
+    total: number;
+    checked: number;
+    correcto: number;
+    falta: number;
+    sobra: number;
+    movido: number;
+    cantidadIncorrecta: number;
+    aChequear: number;
+    incorrecta: number; // POSICION_INCORRECTA (vacía / no está)
+    incorrectoTotal: number; // falta + sobra + movido + cantidadIncorrecta + incorrecta
+    pendiente: number;
+    appliedCount: number;
+    completionPct: number;
+    accuracyPct: number;
+    issueBreakdown: Record<string, number>;
+}
+
+const INCORRECT_TAGS = new Set([
+    'FALTA',
+    'SOBRA',
+    'MOVIDO',
+    'CANTIDAD_INCORRECTA',
+    'POSICION_INCORRECTA',
+]);
 
 @Injectable()
 export class InventoryCheckService {
@@ -55,6 +87,125 @@ export class InventoryCheckService {
         return partsA.length - partsB.length;
     }
 
+    private computeSummaryFromItems(items: InventoryCheckItemEntity[]): ComputedCheckSummary {
+        let correcto = 0;
+        let falta = 0;
+        let sobra = 0;
+        let movido = 0;
+        let cantidadIncorrecta = 0;
+        let aChequear = 0;
+        let incorrecta = 0;
+        let pendiente = 0;
+        let appliedCount = 0;
+        const issueBreakdown: Record<string, number> = {};
+
+        for (const item of items) {
+            switch (item.tag) {
+                case 'CORRECTO':
+                    correcto++;
+                    break;
+                case 'FALTA':
+                    falta++;
+                    break;
+                case 'SOBRA':
+                    sobra++;
+                    break;
+                case 'MOVIDO':
+                    movido++;
+                    break;
+                case 'CANTIDAD_INCORRECTA':
+                    cantidadIncorrecta++;
+                    break;
+                case 'A_CHEQUEAR':
+                    aChequear++;
+                    break;
+                case 'POSICION_INCORRECTA':
+                    incorrecta++;
+                    break;
+                default:
+                    pendiente++;
+                    break;
+            }
+            if (item.discrepancyData?.applied) {
+                appliedCount++;
+            }
+            if (item.tag !== 'CORRECTO' && item.tag !== 'PENDIENTE' && item.observacion) {
+                const key = item.observacion.trim();
+                if (key) {
+                    issueBreakdown[key] = (issueBreakdown[key] || 0) + 1;
+                }
+            }
+        }
+
+        const total = items.length;
+        const checked = total - pendiente;
+        const incorrectoTotal = falta + sobra + movido + cantidadIncorrecta + incorrecta;
+        const completionPct = total > 0 ? Math.round((checked / total) * 100) : 0;
+        const accuracyPct = checked > 0 ? Math.round((correcto / checked) * 100) : 0;
+
+        return {
+            total,
+            checked,
+            correcto,
+            falta,
+            sobra,
+            movido,
+            cantidadIncorrecta,
+            aChequear,
+            incorrecta,
+            incorrectoTotal,
+            pendiente,
+            appliedCount,
+            completionPct,
+            accuracyPct,
+            issueBreakdown,
+        };
+    }
+
+    /**
+     * Recomputes lightweight counters on the parent check row using a SQL GROUP BY
+     * so we never load all items/JSONB into memory during item updates.
+     */
+    private async syncCheckCounters(checkId: string): Promise<void> {
+        const rows: { tag: string; cnt: string }[] = await this.itemRepo
+            .createQueryBuilder('i')
+            .select('i.tag', 'tag')
+            .addSelect('COUNT(*)', 'cnt')
+            .where('i.checkId = :checkId', { checkId })
+            .groupBy('i.tag')
+            .getRawMany();
+
+        let total = 0;
+        let correcto = 0;
+        let aChequear = 0;
+        let incorrecto = 0;
+        let pendiente = 0;
+
+        for (const r of rows) {
+            const count = Number(r.cnt || 0);
+            total += count;
+            if (r.tag === 'CORRECTO') correcto += count;
+            else if (r.tag === 'A_CHEQUEAR') aChequear += count;
+            else if (INCORRECT_TAGS.has(r.tag)) incorrecto += count;
+            else pendiente += count;
+        }
+
+        const checked = total - pendiente;
+        const completionPct = total > 0 ? Math.round((checked / total) * 100) : 0;
+        const accuracyPct = checked > 0 ? Math.round((correcto / checked) * 100) : 0;
+
+        await this.checkRepo.update(checkId, {
+            totalPositions: total,
+            checkedPositions: checked,
+            correctCount: correcto,
+            toCheckCount: aChequear,
+            incorrectCount: incorrecto,
+            pendingCount: pendiente,
+            completionPct,
+            accuracyPct,
+        });
+    }
+
     async create(
         depositoId: string,
         userId: string,
@@ -64,6 +215,8 @@ export class InventoryCheckService {
         const categoryId = filters?.categoryId || undefined;
         const supplierId = filters?.supplierId || undefined;
         const itemId = filters?.itemId || undefined;
+        const titulo = filters?.titulo?.trim() || null;
+        const observaciones = filters?.observaciones?.trim() || null;
         const hasFilters = Boolean(categoryId || supplierId || itemId);
 
         // 1. Verificar si ya hay un chequeo EN_PROGRESO para el mismo alcance
@@ -84,9 +237,7 @@ export class InventoryCheckService {
                     'Ya existe un chequeo de inventario en progreso para este depósito y filtros. Retomalo o confirmá explícitamente cerrarlo antes de iniciar uno nuevo.'
                 );
             }
-            activeCheck.status = 'COMPLETADO';
-            activeCheck.completedAt = new Date();
-            await this.checkRepo.save(activeCheck);
+            await this.complete(activeCheck.id);
         }
 
         // 2. Query stock balances for this depot (and optionally filter by category, supplier, item)
@@ -139,7 +290,6 @@ export class InventoryCheckService {
         let positionsToCheck: { id: string; codigo: string; stocks: any[] }[] = [];
 
         if (hasFilters) {
-            // ONLY the positions that currently have stock matching the filters
             positionsToCheck = Array.from(stockByPosition.entries()).map(([posId, data]) => ({
                 id: posId,
                 codigo: data.pos.codigo,
@@ -151,36 +301,46 @@ export class InventoryCheckService {
                 );
             }
         } else {
-            // Full depot check: all active positions in the depot
             const positions = await this.positionRepo.find({
-                where: { depositoId, activo: true }
+                where: { depositoId, activo: true },
             });
             positionsToCheck = positions.map(pos => ({
                 id: pos.id,
                 codigo: pos.codigo,
-                stocks: stockByPosition.get(pos.id)?.stocks || []
+                stocks: stockByPosition.get(pos.id)?.stocks || [],
             }));
         }
 
-        // Sort positions alphanumeric
         positionsToCheck.sort((a, b) => this.sortAlphanumeric(a.codigo, b.codigo));
 
-        // 3. Create Check and Items
+        const totalPositions = positionsToCheck.length;
+
+        // 3. Create Check and working Items
         const check = this.checkRepo.create({
             depositoId,
             categoryId: categoryId || null,
             supplierId: supplierId || null,
             itemId: itemId || null,
             userId,
+            titulo,
+            observaciones,
             status: 'EN_PROGRESO',
-            items: positionsToCheck.map(pos => {
-                return this.itemRepo.create({
+            totalPositions,
+            checkedPositions: 0,
+            correctCount: 0,
+            toCheckCount: 0,
+            incorrectCount: 0,
+            pendingCount: totalPositions,
+            completionPct: 0,
+            accuracyPct: 0,
+            items: positionsToCheck.map(pos =>
+                this.itemRepo.create({
                     posicionId: pos.id,
                     posicionCodigo: pos.codigo,
                     tag: 'PENDIENTE',
                     stockSnapshot: pos.stocks,
-                });
-            })
+                }),
+            ),
         });
 
         return await this.checkRepo.save(check);
@@ -223,21 +383,19 @@ export class InventoryCheckService {
             query.andWhere('check.startedAt <= :hasta', { hasta: filters.hasta });
         }
 
-        query.orderBy('check.startedAt', 'DESC');
+        query.orderBy('check.startedAt', 'DESC').take(150);
         return await query.getMany();
     }
 
     async findOne(id: string) {
         const check = await this.checkRepo.findOne({
             where: { id },
-            relations: ['depot', 'category', 'supplier', 'item', 'items', 'items.posicion']
+            relations: ['depot', 'category', 'supplier', 'item', 'items'],
         });
         if (!check) throw new NotFoundException(`Check ${id} not found`);
 
-        // Sort items by position codigo using the same logic
         check.items.sort((a, b) => this.sortAlphanumeric(a.posicionCodigo, b.posicionCodigo));
 
-        // Return with depot aliased as deposito for frontend compatibility
         return {
             ...check,
             deposito: check.depot,
@@ -262,30 +420,81 @@ export class InventoryCheckService {
         if (!item) throw new NotFoundException(`Item ${itemId} not found in check ${checkId}`);
 
         item.tag = data.tag as any;
-        if (data.observacion !== undefined) item.observacion = data.observacion;
-        if (data.notaLibre !== undefined) item.notaLibre = data.notaLibre;
+        if (data.observacion !== undefined) item.observacion = data.observacion?.trim() || null;
+        if (data.notaLibre !== undefined) item.notaLibre = data.notaLibre?.trim() || null;
         if (data.realQtyPrincipal !== undefined) item.realQtyPrincipal = data.realQtyPrincipal;
         if (data.realQtySecundaria !== undefined) item.realQtySecundaria = data.realQtySecundaria;
         if (data.discrepancyData !== undefined) item.discrepancyData = data.discrepancyData;
         if (data.tag === 'CORRECTO' || data.tag === 'PENDIENTE') {
             item.discrepancyData = null;
         }
-        item.checkedAt = new Date();
+        item.checkedAt = data.tag === 'PENDIENTE' ? null : new Date();
 
-        return await this.itemRepo.save(item);
+        const saved = await this.itemRepo.save(item);
+        await this.syncCheckCounters(checkId);
+        return saved;
     }
 
-    async complete(id: string) {
-        const check = await this.checkRepo.findOne({ where: { id } });
-        if (!check) throw new NotFoundException(`Check ${id} not found`);
-        if (check.status === 'COMPLETADO') {
-            return check;
-        }
+    async complete(id: string, body?: { titulo?: string | null; observaciones?: string | null }) {
+        return await this.dataSource.transaction(async (manager) => {
+            const checkRepo = manager.getRepository(InventoryCheckEntity);
+            const itemRepo = manager.getRepository(InventoryCheckItemEntity);
 
-        check.status = 'COMPLETADO';
-        check.completedAt = new Date();
+            const check = await checkRepo.findOne({
+                where: { id },
+                relations: ['depot', 'category', 'supplier', 'item'],
+            });
+            if (!check) throw new NotFoundException(`Check ${id} not found`);
+            if (check.status === 'COMPLETADO') {
+                return check;
+            }
 
-        return await this.checkRepo.save(check);
+            const items = await itemRepo.find({ where: { checkId: id } });
+            const computed = this.computeSummaryFromItems(items);
+
+            // Compact: remove CORRECTO and PENDIENTE items that have no observations/notes
+            const idsToPrune = items
+                .filter(i => {
+                    const hasObs = Boolean(i.observacion && i.observacion.trim().length > 0);
+                    const hasNote = Boolean(i.notaLibre && i.notaLibre.trim().length > 0);
+                    return (i.tag === 'CORRECTO' || i.tag === 'PENDIENTE') && !hasObs && !hasNote;
+                })
+                .map(i => i.id);
+
+            if (idsToPrune.length > 0) {
+                await itemRepo.delete(idsToPrune);
+            }
+
+            if (body?.titulo !== undefined) {
+                check.titulo = body.titulo?.trim() || check.titulo;
+            }
+            if (body?.observaciones !== undefined) {
+                check.observaciones = body.observaciones?.trim() || null;
+            }
+
+            check.status = 'COMPLETADO';
+            check.completedAt = new Date();
+            check.totalPositions = computed.total;
+            check.checkedPositions = computed.checked;
+            check.correctCount = computed.correcto;
+            check.toCheckCount = computed.aChequear;
+            check.incorrectCount = computed.incorrectoTotal;
+            check.pendingCount = computed.pendiente;
+            check.completionPct = computed.completionPct;
+            check.accuracyPct = computed.accuracyPct;
+            check.summaryData = {
+                falta: computed.falta,
+                sobra: computed.sobra,
+                movido: computed.movido,
+                cantidadIncorrecta: computed.cantidadIncorrecta,
+                incorrecta: computed.incorrecta,
+                appliedCount: computed.appliedCount,
+                issueBreakdown: computed.issueBreakdown,
+                prunedCount: idsToPrune.length,
+            };
+
+            return await checkRepo.save(check);
+        });
     }
 
     async applyChanges(checkId: string, user: any, actions: ApplyCheckActionDto[]) {
@@ -449,8 +658,20 @@ export class InventoryCheckService {
             }
         }
 
+        // Update appliedCount inside summaryData if present
+        const appliedNow = results.filter(r => r.status === 'APPLIED').length;
+        if (appliedNow > 0 && check.summaryData) {
+            const totalApplied = await this.itemRepo
+                .createQueryBuilder('i')
+                .where('i.checkId = :checkId', { checkId })
+                .andWhere(`(i."discrepancyData"->>'applied')::boolean = true`)
+                .getCount();
+            check.summaryData = { ...check.summaryData, appliedCount: totalApplied };
+            await this.checkRepo.save(check);
+        }
+
         return {
-            appliedCount: results.filter(r => r.status === 'APPLIED').length,
+            appliedCount: appliedNow,
             skippedCount: results.filter(r => r.status === 'SKIPPED').length,
             errorCount: results.filter(r => r.status === 'ERROR').length,
             results,
@@ -459,58 +680,136 @@ export class InventoryCheckService {
 
     async getReport(id: string) {
         const check = await this.findOne(id);
+        const liveFromItems = this.computeSummaryFromItems(check.items);
 
-        const total = check.items.length;
-        const correcto = check.items.filter(i => i.tag === 'CORRECTO').length;
-        const falta = check.items.filter(i => i.tag === 'FALTA').length;
-        const sobra = check.items.filter(i => i.tag === 'SOBRA').length;
-        const movido = check.items.filter(i => i.tag === 'MOVIDO').length;
-        const cantidadIncorrecta = check.items.filter(i => i.tag === 'CANTIDAD_INCORRECTA').length;
-        const aChequear = check.items.filter(i => i.tag === 'A_CHEQUEAR').length;
-        const incorrecta = check.items.filter(i => i.tag === 'POSICION_INCORRECTA').length;
-        const pendiente = check.items.filter(i => i.tag === 'PENDIENTE').length;
-        const appliedCount = check.items.filter(i => i.discrepancyData?.applied).length;
+        // If completed & compacted (totalPositions persisted), use persisted totals + live appliedCount
+        const usePersisted = check.status === 'COMPLETADO' && check.totalPositions > 0;
+        const sd = check.summaryData || {};
+
+        const summary = usePersisted
+            ? {
+                total: check.totalPositions,
+                checked: check.checkedPositions,
+                correcto: check.correctCount,
+                aChequear: check.toCheckCount,
+                incorrectoTotal: check.incorrectCount,
+                pendiente: check.pendingCount,
+                completionPct: check.completionPct,
+                accuracyPct: check.accuracyPct,
+                falta: sd.falta ?? liveFromItems.falta,
+                sobra: sd.sobra ?? liveFromItems.sobra,
+                movido: sd.movido ?? liveFromItems.movido,
+                cantidadIncorrecta: sd.cantidadIncorrecta ?? liveFromItems.cantidadIncorrecta,
+                incorrecta: sd.incorrecta ?? liveFromItems.incorrecta,
+                appliedCount: liveFromItems.appliedCount,
+                compacted: Boolean(sd.prunedCount && sd.prunedCount > 0),
+            }
+            : {
+                total: liveFromItems.total,
+                checked: liveFromItems.checked,
+                correcto: liveFromItems.correcto,
+                aChequear: liveFromItems.aChequear,
+                incorrectoTotal: liveFromItems.incorrectoTotal,
+                pendiente: liveFromItems.pendiente,
+                completionPct: liveFromItems.completionPct,
+                accuracyPct: liveFromItems.accuracyPct,
+                falta: liveFromItems.falta,
+                sobra: liveFromItems.sobra,
+                movido: liveFromItems.movido,
+                cantidadIncorrecta: liveFromItems.cantidadIncorrecta,
+                incorrecta: liveFromItems.incorrecta,
+                appliedCount: liveFromItems.appliedCount,
+                compacted: false,
+            };
 
         return {
             ...check,
-            summary: {
-                total,
-                correcto,
-                falta,
-                sobra,
-                movido,
-                cantidadIncorrecta,
-                aChequear,
-                incorrecta,
-                pendiente,
-                appliedCount,
-            },
+            summary,
         };
     }
 
     async getDashboardAnalytics() {
+        // Lightweight query: NEVER joins items / stockSnapshot JSONB into RAM
         const checks = await this.checkRepo.find({
-            relations: ['depot', 'items'],
+            relations: ['depot', 'category', 'supplier', 'item'],
             order: { startedAt: 'DESC' },
+            take: 150,
         });
+
+        // For legacy checks created before v2 (totalPositions === 0), run ONE lightweight SQL GROUP BY
+        const legacyIds = checks.filter(c => !c.totalPositions).map(c => c.id);
+        const legacyMap = new Map<string, {
+            total: number;
+            reviewed: number;
+            correcto: number;
+            aChequear: number;
+            incorrecta: number;
+            pendiente: number;
+        }>();
+
+        if (legacyIds.length > 0) {
+            const rawCounts: { checkId: string; tag: string; cnt: string }[] = await this.itemRepo
+                .createQueryBuilder('i')
+                .select('i.checkId', 'checkId')
+                .addSelect('i.tag', 'tag')
+                .addSelect('COUNT(*)', 'cnt')
+                .where('i.checkId IN (:...ids)', { ids: legacyIds })
+                .groupBy('i.checkId')
+                .addGroupBy('i.tag')
+                .getRawMany();
+
+            for (const row of rawCounts) {
+                if (!legacyMap.has(row.checkId)) {
+                    legacyMap.set(row.checkId, { total: 0, reviewed: 0, correcto: 0, aChequear: 0, incorrecta: 0, pendiente: 0 });
+                }
+                const entry = legacyMap.get(row.checkId)!;
+                const count = Number(row.cnt || 0);
+                entry.total += count;
+                if (row.tag === 'PENDIENTE') {
+                    entry.pendiente += count;
+                } else {
+                    entry.reviewed += count;
+                    if (row.tag === 'CORRECTO') entry.correcto += count;
+                    else if (row.tag === 'A_CHEQUEAR') entry.aChequear += count;
+                    else if (INCORRECT_TAGS.has(row.tag)) entry.incorrecta += count;
+                }
+            }
+        }
 
         const totalChecks = checks.length;
         const completedChecks = checks.filter(c => c.status === 'COMPLETADO').length;
 
-        // Calculate average duration in minutes for completed checks
         let totalDurationMs = 0;
         let completedWithDurationCount = 0;
+        const issueBreakdown: Record<string, number> = {};
 
         const checkSummaries = checks.map(c => {
-            const total = c.items?.length || 0;
-            const reviewed = c.items?.filter(i => i.tag !== 'PENDIENTE').length || 0;
-            const correcto = c.items?.filter(i => i.tag === 'CORRECTO').length || 0;
-            const aChequear = c.items?.filter(i => i.tag === 'A_CHEQUEAR').length || 0;
-            const incorrecta = c.items?.filter(i => i.tag === 'POSICION_INCORRECTA').length || 0;
-            const pendiente = total - reviewed;
+            let total = c.totalPositions;
+            let reviewed = c.checkedPositions;
+            let correcto = c.correctCount;
+            let aChequear = c.toCheckCount;
+            let incorrecta = c.incorrectCount;
+            let pendiente = c.pendingCount;
+            let accuracyPct = c.accuracyPct;
+            let completionPct = c.completionPct;
 
-            const accuracyPct = reviewed > 0 ? Math.round((correcto / reviewed) * 100) : 0;
-            const completionPct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
+            if (!total && legacyMap.has(c.id)) {
+                const leg = legacyMap.get(c.id)!;
+                total = leg.total;
+                reviewed = leg.reviewed;
+                correcto = leg.correcto;
+                aChequear = leg.aChequear;
+                incorrecta = leg.incorrecta;
+                pendiente = leg.pendiente;
+                accuracyPct = reviewed > 0 ? Math.round((correcto / reviewed) * 100) : 0;
+                completionPct = total > 0 ? Math.round((reviewed / total) * 100) : 0;
+            }
+
+            if (c.summaryData?.issueBreakdown && typeof c.summaryData.issueBreakdown === 'object') {
+                for (const [k, v] of Object.entries(c.summaryData.issueBreakdown)) {
+                    issueBreakdown[k] = (issueBreakdown[k] || 0) + Number(v || 0);
+                }
+            }
 
             let durationMinutes: number | null = null;
             if (c.startedAt && c.completedAt) {
@@ -524,13 +823,24 @@ export class InventoryCheckService {
                 }
             }
 
+            const scopeParts: string[] = [];
+            if (c.category?.nombre) scopeParts.push(`Cat: ${c.category.nombre}`);
+            if (c.supplier?.name) scopeParts.push(`Prov: ${c.supplier.name}`);
+            if (c.item?.descripcion || c.item?.codigoInterno) {
+                scopeParts.push(`Mat: ${c.item.descripcion || c.item.codigoInterno}`);
+            }
+
             return {
                 id: c.id,
+                titulo: c.titulo || (scopeParts.length > 0 ? scopeParts.join(' · ') : 'Depósito completo'),
+                depositoId: c.depositoId,
                 depositoNombre: c.depot?.nombre || 'Depósito',
+                scopeBadges: scopeParts,
                 status: c.status,
                 startedAt: c.startedAt,
                 completedAt: c.completedAt,
                 durationMinutes,
+                observaciones: c.observaciones || null,
                 stats: {
                     total,
                     reviewed,
@@ -540,7 +850,7 @@ export class InventoryCheckService {
                     pendiente,
                     accuracyPct,
                     completionPct,
-                }
+                },
             };
         });
 
@@ -548,23 +858,15 @@ export class InventoryCheckService {
             ? Math.round((totalDurationMs / completedWithDurationCount) / 60000)
             : 0;
 
-        const globalAccuracyPct = checkSummaries.length > 0
-            ? Math.round(checkSummaries.reduce((acc, c) => acc + c.stats.accuracyPct, 0) / checkSummaries.length)
+        const withReviewed = checkSummaries.filter(c => c.stats.reviewed > 0);
+        const globalAccuracyPct = withReviewed.length > 0
+            ? Math.round(withReviewed.reduce((acc, c) => acc + c.stats.accuracyPct, 0) / withReviewed.length)
             : 0;
 
-        const globalCompletionPct = checkSummaries.length > 0
-            ? Math.round(checkSummaries.reduce((acc, c) => acc + c.stats.completionPct, 0) / checkSummaries.length)
+        const withTotal = checkSummaries.filter(c => c.stats.total > 0);
+        const globalCompletionPct = withTotal.length > 0
+            ? Math.round(withTotal.reduce((acc, c) => acc + c.stats.completionPct, 0) / withTotal.length)
             : 0;
-
-        // Top recurring issue types across all checks
-        const issueBreakdown: Record<string, number> = {};
-        checks.forEach(c => {
-            c.items?.forEach(item => {
-                if (item.observacion) {
-                    issueBreakdown[item.observacion] = (issueBreakdown[item.observacion] || 0) + 1;
-                }
-            });
-        });
 
         return {
             summaryMetrics: {
@@ -580,4 +882,3 @@ export class InventoryCheckService {
         };
     }
 }
-
