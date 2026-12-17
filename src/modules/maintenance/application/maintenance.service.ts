@@ -1058,4 +1058,501 @@ export class MaintenanceService implements OnModuleInit {
         await this.changeRepo.remove(change);
         return { message: 'Cambio eliminado correctamente' };
     }
+
+    // ===== DISPONIBILIDAD HISTÓRICA =====
+
+    private computeMedian(values: number[]): number {
+        if (!values || values.length === 0) return 0;
+        const sorted = [...values].sort((a, b) => a - b);
+        const half = Math.floor(sorted.length / 2);
+        if (sorted.length % 2 !== 0) return sorted[half];
+        return Math.round((sorted[half - 1] + sorted[half]) / 2);
+    }
+
+    private mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
+        if (intervals.length <= 1) return intervals;
+        const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+        const merged: Array<[number, number]> = [sorted[0]];
+        for (let i = 1; i < sorted.length; i++) {
+            const prev = merged[merged.length - 1];
+            const curr = sorted[i];
+            if (curr[0] <= prev[1]) {
+                prev[1] = Math.max(prev[1], curr[1]);
+            } else {
+                merged.push([curr[0], curr[1]]);
+            }
+        }
+        return merged;
+    }
+
+    private sumIntervals(intervals: Array<[number, number]>): number {
+        let total = 0;
+        for (const [s, e] of intervals) {
+            if (e > s) total += e - s;
+        }
+        return total;
+    }
+
+    private sumIntervalsInWindow(intervals: Array<[number, number]>, winStart: number, winEnd: number): number {
+        let total = 0;
+        for (const [s, e] of intervals) {
+            const a = Math.max(s, winStart);
+            const b = Math.min(e, winEnd);
+            if (b > a) total += b - a;
+        }
+        return total;
+    }
+
+    private getArgentinaDateString(date: Date): string {
+        const argTime = new Date(date.getTime() - 3 * 60 * 60 * 1000);
+        return argTime.toISOString().slice(0, 10);
+    }
+
+    async getDisponibilidadHistorica(query: {
+        startDate?: string;
+        endDate?: string;
+        plantId?: string;
+        typeId?: string;
+        machineId?: string;
+    }) {
+        const now = new Date();
+        const defaultEndStr = this.getArgentinaDateString(now);
+        const sevenDaysAgo = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
+        const defaultStartStr = this.getArgentinaDateString(sevenDaysAgo);
+
+        const startDateStr = query.startDate || defaultStartStr;
+        const endDateStr = query.endDate || defaultEndStr;
+
+        const periodStart = new Date(`${startDateStr}T00:00:00.000-03:00`);
+        const rawPeriodEnd = new Date(`${endDateStr}T23:59:59.999-03:00`);
+        const periodEnd = rawPeriodEnd > now ? now : rawPeriodEnd;
+
+        const startMs = periodStart.getTime();
+        const endMs = periodEnd.getTime();
+
+        if (isNaN(startMs) || isNaN(endMs) || endMs <= startMs) {
+            return {
+                period: {
+                    startDate: startDateStr,
+                    endDate: endDateStr,
+                    effectiveStart: periodStart.toISOString(),
+                    effectiveEnd: periodEnd.toISOString(),
+                    calendarMsPerMachine: 0,
+                },
+                summary: {
+                    totalMachines: 0,
+                    availabilityPct: 0,
+                    calendarMs: 0,
+                    expectedChangesMs: 0,
+                    expectedUptimeMs: 0,
+                    actualChangesMs: 0,
+                    changeDeviationMs: 0,
+                    downtimeFailuresMs: 0,
+                    overlapMs: 0,
+                    totalDowntimeMs: 0,
+                    actualUptimeMs: 0,
+                    totalChanges: 0,
+                    totalFailures: 0,
+                },
+                changeMedians: [],
+                dailySeries: [],
+                machines: [],
+            };
+        }
+
+        // 1. Obtener máquinas filtradas
+        const resolvedTypeIds = await this.resolveTypeIds(query.typeId);
+        const mQb = this.machineRepo.createQueryBuilder('m')
+            .leftJoinAndSelect('m.plant', 'plant')
+            .leftJoinAndSelect('m.type', 'type')
+            .orderBy('m.number', 'ASC');
+
+        if (query.plantId && query.plantId !== 'ALL') {
+            mQb.andWhere('m.plantId = :plantId', { plantId: query.plantId });
+        }
+        if (resolvedTypeIds && resolvedTypeIds.length > 0) {
+            mQb.andWhere('m.typeId IN (:...typeIds)', { typeIds: resolvedTypeIds });
+        }
+        if (query.machineId && query.machineId !== 'ALL') {
+            mQb.andWhere('m.id = :machineId', { machineId: query.machineId });
+        }
+
+        const machines = await mQb.getMany();
+        const calendarMsPerMachine = endMs - startMs;
+
+        if (machines.length === 0) {
+            return {
+                period: {
+                    startDate: startDateStr,
+                    endDate: endDateStr,
+                    effectiveStart: periodStart.toISOString(),
+                    effectiveEnd: periodEnd.toISOString(),
+                    calendarMsPerMachine,
+                },
+                summary: {
+                    totalMachines: 0,
+                    availabilityPct: 0,
+                    calendarMs: 0,
+                    expectedChangesMs: 0,
+                    expectedUptimeMs: 0,
+                    actualChangesMs: 0,
+                    changeDeviationMs: 0,
+                    downtimeFailuresMs: 0,
+                    overlapMs: 0,
+                    totalDowntimeMs: 0,
+                    actualUptimeMs: 0,
+                    totalChanges: 0,
+                    totalFailures: 0,
+                },
+                changeMedians: [],
+                dailySeries: [],
+                machines: [],
+            };
+        }
+
+        const machineIds = machines.map(m => m.id);
+
+        // 2. Calcular medianas históricas globales por combinación de changeTypes (solo columnas livianas)
+        const finishedChangesRaw = await this.changeRepo.createQueryBuilder('c')
+            .select('c.changeTypes', 'changeTypes')
+            .addSelect('c.startTime', 'startTime')
+            .addSelect('c.endTime', 'endTime')
+            .where('c.endTime IS NOT NULL')
+            .andWhere('c.endTime > c.startTime')
+            .getRawMany();
+
+        const durationsByCombo = new Map<string, { combination: string[]; durations: number[] }>();
+        const allFinishedDurations: number[] = [];
+
+        for (const row of finishedChangesRaw) {
+            const s = new Date(row.startTime).getTime();
+            const e = new Date(row.endTime).getTime();
+            const dur = e - s;
+            if (!isFinite(dur) || dur <= 0) continue;
+
+            const typesArr: string[] = Array.isArray(row.changeTypes)
+                ? [...row.changeTypes].map(String).sort()
+                : [];
+            const key = typesArr.length > 0 ? typesArr.join('+') : 'OTRO';
+
+            if (!durationsByCombo.has(key)) {
+                durationsByCombo.set(key, { combination: typesArr, durations: [] });
+            }
+            durationsByCombo.get(key)!.durations.push(dur);
+            allFinishedDurations.push(dur);
+        }
+
+        const globalMedianMs = this.computeMedian(allFinishedDurations);
+        const medianByKey = new Map<string, number>();
+        const changeMedians: Array<{
+            key: string;
+            combination: string[];
+            medianMs: number;
+            sampleCount: number;
+        }> = [];
+
+        for (const [key, entry] of durationsByCombo.entries()) {
+            const med = this.computeMedian(entry.durations);
+            medianByKey.set(key, med);
+            changeMedians.push({
+                key,
+                combination: entry.combination,
+                medianMs: med,
+                sampleCount: entry.durations.length,
+            });
+        }
+        changeMedians.sort((a, b) => b.sampleCount - a.sampleCount);
+
+        // 3. Estado inicial de cada máquina justo antes de periodStart (1 query optimizada)
+        const prevLogsRaw: Array<{ machineId: string; toStatus: MachineStatus }> = await this.dataSource.query(
+            `SELECT DISTINCT ON ("machineId") "machineId", "toStatus"
+             FROM maintenance_logs
+             WHERE "machineId" = ANY($1) AND "timestamp" < $2
+             ORDER BY "machineId", "timestamp" DESC`,
+            [machineIds, periodStart]
+        );
+        const initialStatusByMachine = new Map<string, MachineStatus>();
+        for (const row of prevLogsRaw) {
+            initialStatusByMachine.set(row.machineId, row.toStatus);
+        }
+
+        // 4. Logs dentro del período
+        const periodLogs = await this.logRepo.createQueryBuilder('l')
+            .select(['l.id', 'l.machineId', 'l.toStatus', 'l.timestamp', 'l.failureType'])
+            .where('l.machineId IN (:...machineIds)', { machineIds })
+            .andWhere('l.timestamp >= :start AND l.timestamp <= :end', { start: periodStart, end: periodEnd })
+            .orderBy('l.timestamp', 'ASC')
+            .getMany();
+
+        const logsByMachine = new Map<string, MaintenanceLogEntity[]>();
+        for (const log of periodLogs) {
+            if (!logsByMachine.has(log.machineId)) logsByMachine.set(log.machineId, []);
+            logsByMachine.get(log.machineId)!.push(log);
+        }
+
+        // 5. Cambios que intersectan el período
+        const periodChanges = await this.changeRepo.createQueryBuilder('c')
+            .select(['c.id', 'c.machineId', 'c.changeTypes', 'c.startTime', 'c.endTime', 'c.generatedBy', 'c.observation'])
+            .where('c.machineId IN (:...machineIds)', { machineIds })
+            .andWhere('c.startTime <= :end', { end: periodEnd })
+            .andWhere('(c.endTime IS NULL OR c.endTime >= :start)', { start: periodStart })
+            .orderBy('c.startTime', 'ASC')
+            .getMany();
+
+        const changesByMachine = new Map<string, MachineChangeEntity[]>();
+        for (const ch of periodChanges) {
+            if (!changesByMachine.has(ch.machineId)) changesByMachine.set(ch.machineId, []);
+            changesByMachine.get(ch.machineId)!.push(ch);
+        }
+
+        // 6. Construir intervalos y métricas por máquina
+        const machineIntervals: Array<{
+            mergedFailures: Array<[number, number]>;
+            mergedChanges: Array<[number, number]>;
+            mergedTotal: Array<[number, number]>;
+            changeExpectedEvents: Array<{ startMs: number; expectedMs: number }>;
+        }> = [];
+
+        let sumCalendarMs = 0;
+        let sumExpectedChangesMs = 0;
+        let sumExpectedUptimeMs = 0;
+        let sumActualChangesMs = 0;
+        let sumDowntimeFailuresMs = 0;
+        let sumOverlapMs = 0;
+        let sumTotalDowntimeMs = 0;
+        let sumActualUptimeMs = 0;
+        let sumTotalChanges = 0;
+        let sumTotalFailures = 0;
+
+        const machinesResult = machines.map((m) => {
+            const mLogs = logsByMachine.get(m.id) || [];
+            const mChanges = changesByMachine.get(m.id) || [];
+
+            // 6a. Intervalos de falla desde maintenance_logs
+            const failureIntervals: Array<[number, number]> = [];
+            let currentStatus = initialStatusByMachine.get(m.id) ?? MachineStatus.ACTIVA;
+            let cursor = startMs;
+            let failureCount = !this.isActiveStatus(currentStatus) ? 1 : 0;
+
+            for (const log of mLogs) {
+                const t = log.timestamp.getTime();
+                if (t < startMs || t > endMs) continue;
+
+                const wasActive = this.isActiveStatus(currentStatus);
+                const nowActive = this.isActiveStatus(log.toStatus);
+
+                if (!wasActive && t > cursor) {
+                    failureIntervals.push([cursor, t]);
+                }
+                if (wasActive && !nowActive) {
+                    failureCount++;
+                }
+
+                currentStatus = log.toStatus;
+                cursor = t;
+            }
+            if (!this.isActiveStatus(currentStatus) && endMs > cursor) {
+                failureIntervals.push([cursor, endMs]);
+            }
+
+            // 6b. Intervalos y desvíos de cambios desde machine_changes
+            const changeIntervals: Array<[number, number]> = [];
+            const changeExpectedEvents: Array<{ startMs: number; expectedMs: number }> = [];
+            let rawExpectedChangesMs = 0;
+
+            const changeDetails = mChanges.map((ch) => {
+                const rawStart = ch.startTime.getTime();
+                const rawEnd = ch.endTime ? ch.endTime.getTime() : endMs;
+                const clampedStart = Math.max(rawStart, startMs);
+                const clampedEnd = Math.min(rawEnd, endMs);
+                const actualMs = Math.max(0, clampedEnd - clampedStart);
+
+                if (clampedEnd > clampedStart) {
+                    changeIntervals.push([clampedStart, clampedEnd]);
+                }
+
+                const typesArr = Array.isArray(ch.changeTypes)
+                    ? [...ch.changeTypes].map(String).sort()
+                    : [];
+                const key = typesArr.length > 0 ? typesArr.join('+') : 'OTRO';
+                const expectedMs = medianByKey.get(key) ?? globalMedianMs;
+
+                rawExpectedChangesMs += expectedMs;
+                changeExpectedEvents.push({ startMs: clampedStart, expectedMs });
+
+                return {
+                    id: ch.id,
+                    changeTypes: typesArr,
+                    combinationKey: key,
+                    startTime: ch.startTime.toISOString(),
+                    endTime: ch.endTime ? ch.endTime.toISOString() : null,
+                    isOngoing: !ch.endTime,
+                    expectedMs,
+                    actualMs,
+                    deviationMs: actualMs - expectedMs,
+                    generatedBy: ch.generatedBy,
+                    observation: ch.observation || null,
+                };
+            });
+
+            const mergedFailures = this.mergeIntervals(failureIntervals);
+            const mergedChanges = this.mergeIntervals(changeIntervals);
+            const mergedTotal = this.mergeIntervals([...mergedFailures, ...mergedChanges]);
+
+            const downtimeFailuresMs = this.sumIntervals(mergedFailures);
+            const actualChangesMs = this.sumIntervals(mergedChanges);
+            const totalDowntimeMs = this.sumIntervals(mergedTotal);
+            const overlapMs = Math.max(0, downtimeFailuresMs + actualChangesMs - totalDowntimeMs);
+
+            const expectedChangesMs = Math.min(calendarMsPerMachine, rawExpectedChangesMs);
+            const expectedUptimeMs = Math.max(0, calendarMsPerMachine - expectedChangesMs);
+            const actualUptimeMs = Math.max(0, calendarMsPerMachine - totalDowntimeMs);
+            const changeDeviationMs = actualChangesMs - expectedChangesMs;
+
+            const availabilityPct = expectedUptimeMs > 0
+                ? Math.min(100, Math.round((actualUptimeMs / expectedUptimeMs) * 1000) / 10)
+                : (actualUptimeMs > 0 ? 100 : 0);
+
+            sumCalendarMs += calendarMsPerMachine;
+            sumExpectedChangesMs += expectedChangesMs;
+            sumExpectedUptimeMs += expectedUptimeMs;
+            sumActualChangesMs += actualChangesMs;
+            sumDowntimeFailuresMs += downtimeFailuresMs;
+            sumOverlapMs += overlapMs;
+            sumTotalDowntimeMs += totalDowntimeMs;
+            sumActualUptimeMs += actualUptimeMs;
+            sumTotalChanges += mChanges.length;
+            sumTotalFailures += failureCount;
+
+            machineIntervals.push({
+                mergedFailures,
+                mergedChanges,
+                mergedTotal,
+                changeExpectedEvents,
+            });
+
+            return {
+                machineId: m.id,
+                number: m.number,
+                nombre: m.nombre,
+                codigoInterno: m.codigoInterno,
+                currentStatus: m.status,
+                plantName: m.plant?.name || '',
+                typeName: m.type?.name || '',
+                availabilityPct,
+                calendarMs: calendarMsPerMachine,
+                expectedChangesMs,
+                expectedUptimeMs,
+                actualChangesMs,
+                changeDeviationMs,
+                downtimeFailuresMs,
+                overlapMs,
+                totalDowntimeMs,
+                actualUptimeMs,
+                changeCount: mChanges.length,
+                failureCount,
+                changes: changeDetails,
+            };
+        });
+
+        const generalAvailabilityPct = sumExpectedUptimeMs > 0
+            ? Math.min(100, Math.round((sumActualUptimeMs / sumExpectedUptimeMs) * 1000) / 10)
+            : (sumActualUptimeMs > 0 ? 100 : 0);
+
+        // 7. Serie diaria (hasta 90 días para mantener respuesta ágil)
+        const dailySeries: Array<{
+            date: string;
+            availabilityPct: number;
+            expectedUptimeHours: number;
+            actualUptimeHours: number;
+            failuresHours: number;
+            actualChangesHours: number;
+            expectedChangesHours: number;
+            changeDeviationMinutes: number;
+        }> = [];
+
+        const dayMs = 24 * 60 * 60 * 1000;
+        const totalDaysApprox = Math.ceil((endMs - startMs) / dayMs);
+        if (totalDaysApprox <= 90) {
+            let dayCursor = new Date(`${startDateStr}T00:00:00.000-03:00`).getTime();
+            while (dayCursor < endMs) {
+                const winStart = Math.max(dayCursor, startMs);
+                const winEnd = Math.min(dayCursor + dayMs, endMs);
+                const winDur = Math.max(0, winEnd - winStart);
+
+                if (winDur > 0) {
+                    let dExpectedChanges = 0;
+                    let dExpectedUptime = 0;
+                    let dActualChanges = 0;
+                    let dFailures = 0;
+                    let dActualUptime = 0;
+
+                    for (const mi of machineIntervals) {
+                        const mFail = this.sumIntervalsInWindow(mi.mergedFailures, winStart, winEnd);
+                        const mChg = this.sumIntervalsInWindow(mi.mergedChanges, winStart, winEnd);
+                        const mTot = this.sumIntervalsInWindow(mi.mergedTotal, winStart, winEnd);
+                        let mExpChg = 0;
+                        for (const ev of mi.changeExpectedEvents) {
+                            if (ev.startMs >= winStart && ev.startMs < winEnd) {
+                                mExpChg += ev.expectedMs;
+                            }
+                        }
+                        mExpChg = Math.min(winDur, mExpChg);
+
+                        dExpectedChanges += mExpChg;
+                        dExpectedUptime += Math.max(0, winDur - mExpChg);
+                        dActualChanges += mChg;
+                        dFailures += mFail;
+                        dActualUptime += Math.max(0, winDur - mTot);
+                    }
+
+                    const dAvail = dExpectedUptime > 0
+                        ? Math.min(100, Math.round((dActualUptime / dExpectedUptime) * 1000) / 10)
+                        : (dActualUptime > 0 ? 100 : 0);
+
+                    const toHours = (ms: number) => Math.round((ms / 3600000) * 100) / 100;
+                    dailySeries.push({
+                        date: this.getArgentinaDateString(new Date(dayCursor + 12 * 60 * 60 * 1000)),
+                        availabilityPct: dAvail,
+                        expectedUptimeHours: toHours(dExpectedUptime),
+                        actualUptimeHours: toHours(dActualUptime),
+                        failuresHours: toHours(dFailures),
+                        actualChangesHours: toHours(dActualChanges),
+                        expectedChangesHours: toHours(dExpectedChanges),
+                        changeDeviationMinutes: Math.round((dActualChanges - dExpectedChanges) / 60000),
+                    });
+                }
+
+                dayCursor += dayMs;
+            }
+        }
+
+        return {
+            period: {
+                startDate: startDateStr,
+                endDate: endDateStr,
+                effectiveStart: periodStart.toISOString(),
+                effectiveEnd: periodEnd.toISOString(),
+                calendarMsPerMachine,
+            },
+            summary: {
+                totalMachines: machines.length,
+                availabilityPct: generalAvailabilityPct,
+                calendarMs: sumCalendarMs,
+                expectedChangesMs: sumExpectedChangesMs,
+                expectedUptimeMs: sumExpectedUptimeMs,
+                actualChangesMs: sumActualChangesMs,
+                changeDeviationMs: sumActualChangesMs - sumExpectedChangesMs,
+                downtimeFailuresMs: sumDowntimeFailuresMs,
+                overlapMs: sumOverlapMs,
+                totalDowntimeMs: sumTotalDowntimeMs,
+                actualUptimeMs: sumActualUptimeMs,
+                totalChanges: sumTotalChanges,
+                totalFailures: sumTotalFailures,
+            },
+            changeMedians,
+            dailySeries,
+            machines: machinesResult,
+        };
+    }
 }

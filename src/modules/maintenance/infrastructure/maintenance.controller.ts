@@ -22,6 +22,23 @@ export class MaintenanceController {
         return this.maintenanceService.getMachineTypes(detailed === 'true');
     }
 
+    @Get('disponibilidad')
+    getDisponibilidadHistorica(
+        @Query('startDate') startDate?: string,
+        @Query('endDate') endDate?: string,
+        @Query('plantId') plantId?: string,
+        @Query('typeId') typeId?: string,
+        @Query('machineId') machineId?: string,
+    ) {
+        return this.maintenanceService.getDisponibilidadHistorica({
+            startDate,
+            endDate,
+            plantId,
+            typeId,
+            machineId,
+        });
+    }
+
     @Get('machines')
     getMachines(
         @Query('plantId') plantId?: string,
