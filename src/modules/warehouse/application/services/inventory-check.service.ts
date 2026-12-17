@@ -18,6 +18,37 @@ export interface CreateInventoryCheckFilters {
     observaciones?: string;
 }
 
+export interface SubmitBulkCheckItemDto {
+    posicionId: string;
+    posicionCodigo: string;
+    tag: 'PENDIENTE' | 'CORRECTO' | 'FALTA' | 'SOBRA' | 'MOVIDO' | 'CANTIDAD_INCORRECTA' | 'A_CHEQUEAR' | 'POSICION_INCORRECTA';
+    observacion?: string | null;
+    notaLibre?: string | null;
+    realQtyPrincipal?: number | null;
+    realQtySecundaria?: number | null;
+    stockSnapshot?: any[] | null;
+    discrepancyData?: InventoryCheckDiscrepancy | null;
+    checkedAt?: string | null;
+}
+
+export interface SubmitBulkCheckDto {
+    depositoId: string;
+    categoryId?: string | null;
+    supplierId?: string | null;
+    itemId?: string | null;
+    titulo?: string | null;
+    observaciones?: string | null;
+    startedAt?: string | null;
+    totalPositions: number;
+    checkedPositions: number;
+    correctCount: number;
+    toCheckCount: number;
+    incorrectCount: number;
+    pendingCount: number;
+    summaryData?: Record<string, any> | null;
+    items: SubmitBulkCheckItemDto[];
+}
+
 export interface ApplyCheckActionDto {
     itemId: string; // InventoryCheckItemEntity.id
     resolution: 'AJUSTE_SUMA' | 'AJUSTE_RESTA' | 'TRASLADO' | 'BAJA_TOTAL';
@@ -339,6 +370,108 @@ export class InventoryCheckService {
                     posicionCodigo: pos.codigo,
                     tag: 'PENDIENTE',
                     stockSnapshot: pos.stocks,
+                }),
+            ),
+        });
+
+        return await this.checkRepo.save(check);
+    }
+
+    /**
+     * Guarda un chequeo ya realizado localmente en un único request (bulk):
+     * persiste la cabecera con todos los contadores y únicamente los ítems
+     * con discrepancia o con observación/nota.
+     */
+    async submitBulk(userId: string, dto: SubmitBulkCheckDto) {
+        if (!dto?.depositoId) {
+            throw new BadRequestException('El depósito es obligatorio.');
+        }
+
+        const totalPositions = Math.max(0, Number(dto.totalPositions || 0));
+        const checkedPositions = Math.max(0, Math.min(totalPositions, Number(dto.checkedPositions || 0)));
+        const correctCount = Math.max(0, Number(dto.correctCount || 0));
+        const toCheckCount = Math.max(0, Number(dto.toCheckCount || 0));
+        const incorrectCount = Math.max(0, Number(dto.incorrectCount || 0));
+        const pendingCount = Math.max(0, Number(dto.pendingCount ?? Math.max(0, totalPositions - checkedPositions)));
+
+        const completionPct = totalPositions > 0 ? Math.round((checkedPositions / totalPositions) * 100) : 0;
+        const accuracyPct = checkedPositions > 0 ? Math.round((correctCount / checkedPositions) * 100) : 0;
+
+        // Asegurar que solo se guarden filas con problema o con observación/nota
+        const itemsToPersist = (Array.isArray(dto.items) ? dto.items : []).filter((i) => {
+            const hasObs = Boolean(i.observacion && i.observacion.trim().length > 0);
+            const hasNote = Boolean(i.notaLibre && i.notaLibre.trim().length > 0);
+            return (i.tag !== 'CORRECTO' && i.tag !== 'PENDIENTE') || hasObs || hasNote;
+        });
+
+        // Recalcular desglose y issueBreakdown en servidor para consistencia
+        let falta = 0;
+        let sobra = 0;
+        let movido = 0;
+        let cantidadIncorrecta = 0;
+        let incorrecta = 0;
+        const issueBreakdown: Record<string, number> = {};
+
+        for (const item of itemsToPersist) {
+            if (item.tag === 'FALTA') falta++;
+            else if (item.tag === 'SOBRA') sobra++;
+            else if (item.tag === 'MOVIDO') movido++;
+            else if (item.tag === 'CANTIDAD_INCORRECTA') cantidadIncorrecta++;
+            else if (item.tag === 'POSICION_INCORRECTA') incorrecta++;
+
+            if (item.tag !== 'CORRECTO' && item.tag !== 'PENDIENTE' && item.observacion) {
+                const key = item.observacion.trim();
+                if (key) issueBreakdown[key] = (issueBreakdown[key] || 0) + 1;
+            }
+        }
+
+        const now = new Date();
+        const parsedStartedAt = dto.startedAt ? new Date(dto.startedAt) : now;
+        const validStartedAt = isNaN(parsedStartedAt.getTime()) ? now : parsedStartedAt;
+
+        const check = this.checkRepo.create({
+            depositoId: dto.depositoId,
+            categoryId: dto.categoryId || null,
+            supplierId: dto.supplierId || null,
+            itemId: dto.itemId || null,
+            userId,
+            titulo: dto.titulo?.trim() || null,
+            observaciones: dto.observaciones?.trim() || null,
+            status: 'COMPLETADO',
+            startedAt: validStartedAt,
+            completedAt: now,
+            totalPositions,
+            checkedPositions,
+            correctCount,
+            toCheckCount,
+            incorrectCount,
+            pendingCount,
+            completionPct,
+            accuracyPct,
+            summaryData: {
+                ...(dto.summaryData || {}),
+                falta,
+                sobra,
+                movido,
+                cantidadIncorrecta,
+                incorrecta,
+                appliedCount: 0,
+                issueBreakdown,
+                prunedCount: Math.max(0, totalPositions - itemsToPersist.length),
+                bulkSubmitted: true,
+            },
+            items: itemsToPersist.map((it) =>
+                this.itemRepo.create({
+                    posicionId: it.posicionId,
+                    posicionCodigo: it.posicionCodigo,
+                    tag: it.tag,
+                    observacion: it.observacion?.trim() || null,
+                    notaLibre: it.notaLibre?.trim() || null,
+                    realQtyPrincipal: it.realQtyPrincipal ?? null,
+                    realQtySecundaria: it.realQtySecundaria ?? null,
+                    stockSnapshot: it.stockSnapshot ?? null,
+                    discrepancyData: it.discrepancyData ?? null,
+                    checkedAt: it.checkedAt ? new Date(it.checkedAt) : now,
                 }),
             ),
         });

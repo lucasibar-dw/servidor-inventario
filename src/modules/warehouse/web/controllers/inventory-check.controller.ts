@@ -4,7 +4,7 @@ import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.gu
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
 import { CurrentUser } from '../../../../infrastructure/auth/decorators/current-user.decorator';
 import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
-import { InventoryCheckService, ApplyCheckActionDto } from '../../application/services/inventory-check.service';
+import { InventoryCheckService, ApplyCheckActionDto, SubmitBulkCheckDto } from '../../application/services/inventory-check.service';
 import { InventoryCheckDiscrepancy } from '../../infrastructure/persistence/entities/inventory-check.entity';
 
 @ApiTags('Warehouse/InventoryChecks')
@@ -41,6 +41,16 @@ export class InventoryCheckController {
             },
             Boolean(body.forceClosePrevious),
         );
+    }
+
+    @Post('submit-bulk')
+    @Roles('SUPERVISOR', 'ADMIN', 'OPERARIO')
+    @ApiOperation({ summary: 'Submit a completed inventory check in a single bulk request (only saving issue/observed rows)' })
+    submitBulk(
+        @CurrentUser() user: { id: string },
+        @Body() body: SubmitBulkCheckDto,
+    ) {
+        return this.service.submitBulk(user.id, body);
     }
 
     @Get()
