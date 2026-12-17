@@ -22,57 +22,12 @@ export class MaintenanceController {
         return this.maintenanceService.getMachineTypes(detailed === 'true');
     }
 
-    @Get('availability-dashboard')
-    getAvailabilityDashboard(
-        @Query('plantId') plantId: string,
-        @Query('typeId') typeId?: string,
-        @Query('startDate') startDate?: string,
-        @Query('endDate') endDate?: string
-    ) {
-        return this.maintenanceService.getAvailabilityDashboard({
-            plantId,
-            typeId,
-            startDate,
-            endDate
-        });
-    }
-
-    @Get('availability-timeline')
-    getAvailabilityTimeline(
-        @Query('plantId') plantId: string,
-        @Query('typeId') typeId?: string,
-        @Query('period') period?: string,
-        @Query('startDate') startDate?: string,
-        @Query('endDate') endDate?: string
-    ) {
-        return this.maintenanceService.getAvailabilityTimeline({
-            plantId,
-            typeId,
-            period,
-            startDate,
-            endDate
-        });
-    }
-
     @Get('machines')
     getMachines(
         @Query('plantId') plantId?: string,
         @Query('typeId') typeId?: string
     ) {
         return this.maintenanceService.getMachines(plantId, typeId);
-    }
-
-    @Get('machines/:id/metrics')
-    getMachineKPIs(
-        @Param('id') id: string,
-        @Query('startDate') startDate?: string,
-        @Query('endDate') endDate?: string
-    ) {
-        return this.maintenanceService.getMachineKPIs(
-            id, 
-            startDate ? new Date(`${startDate}T00:00:00.000-03:00`) : undefined, 
-            endDate ? new Date(`${endDate}T23:59:59.999-03:00`) : undefined
-        );
     }
 
     @Get('metrics')
@@ -141,17 +96,6 @@ export class MaintenanceController {
         return this.maintenanceService.deleteLog(id);
     }
 
-    @Get('stats')
-    getStats(
-        @Query('startDate') startDate: string,
-        @Query('endDate') endDate: string,
-        @Query('startTime') startTime?: string,
-        @Query('endTime') endTime?: string,
-        @Query('plantId') plantId?: string
-    ) {
-        return this.maintenanceService.getMaintenanceStats({ startDate, endDate, startTime, endTime, plantId });
-    }
-
     // ===== MACHINE CHANGES =====
 
     @Post('machine-changes')
@@ -182,16 +126,6 @@ export class MaintenanceController {
         }
     ) {
         return this.maintenanceService.createMachineChangesBulk(body.items);
-    }
-
-    @Get('machine-changes/report')
-    getMachineChangeReport(
-        @Query('plantId') plantId?: string,
-        @Query('startDate') startDate?: string,
-        @Query('endDate') endDate?: string,
-        @Query('typeId') typeId?: string
-    ) {
-        return this.maintenanceService.getMachineChangeReport({ plantId, startDate, endDate, typeId });
     }
 
     @Get('machine-changes')
