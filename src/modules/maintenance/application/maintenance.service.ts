@@ -1406,7 +1406,7 @@ export class MaintenanceService implements OnModuleInit {
 
             const expectedChangesMs = Math.min(calendarMsPerMachine, rawExpectedChangesMs);
             const expectedUptimeMs = Math.max(0, calendarMsPerMachine - expectedChangesMs);
-            const actualUptimeMs = Math.max(0, calendarMsPerMachine - totalDowntimeMs);
+            const actualUptimeMs = Math.max(0, expectedUptimeMs - downtimeFailuresMs);
             const changeDeviationMs = actualChangesMs - expectedChangesMs;
 
             const availabilityPct = expectedUptimeMs > 0
@@ -1490,7 +1490,6 @@ export class MaintenanceService implements OnModuleInit {
                     for (const mi of machineIntervals) {
                         const mFail = this.sumIntervalsInWindow(mi.mergedFailures, winStart, winEnd);
                         const mChg = this.sumIntervalsInWindow(mi.mergedChanges, winStart, winEnd);
-                        const mTot = this.sumIntervalsInWindow(mi.mergedTotal, winStart, winEnd);
                         let mExpChg = 0;
                         for (const ev of mi.changeExpectedEvents) {
                             if (ev.startMs >= winStart && ev.startMs < winEnd) {
@@ -1498,12 +1497,13 @@ export class MaintenanceService implements OnModuleInit {
                             }
                         }
                         mExpChg = Math.min(winDur, mExpChg);
+                        const mExpUptime = Math.max(0, winDur - mExpChg);
 
                         dExpectedChanges += mExpChg;
-                        dExpectedUptime += Math.max(0, winDur - mExpChg);
+                        dExpectedUptime += mExpUptime;
                         dActualChanges += mChg;
                         dFailures += mFail;
-                        dActualUptime += Math.max(0, winDur - mTot);
+                        dActualUptime += Math.max(0, mExpUptime - mFail);
                     }
 
                     const dAvail = dExpectedUptime > 0
