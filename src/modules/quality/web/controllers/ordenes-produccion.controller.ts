@@ -28,9 +28,9 @@ export class OrdenesProduccionController {
 
     @Post('parse')
     @UseInterceptors(
-        FilesInterceptor('files', 50, {
+        FilesInterceptor('files', 30, {
             storage: memoryStorage(),
-            limits: { fileSize: 25 * 1024 * 1024 },
+            limits: { fileSize: 5 * 1024 * 1024 },
             fileFilter: (req, file, cb) => {
                 if (file.mimetype === 'application/pdf' || file.originalname.toLowerCase().endsWith('.pdf')) {
                     cb(null, true);
@@ -50,10 +50,14 @@ export class OrdenesProduccionController {
             throw new BadRequestException('Debes subir al menos un archivo PDF de orden de producción.');
         }
 
-        const filesData = files.map((f) => ({
-            buffer: f.buffer,
-            originalname: f.originalname,
-        }));
+        const filesData = files.map((f) => {
+            const buffer = f.buffer;
+            (f as any).buffer = null;
+            return {
+                buffer,
+                originalname: f.originalname,
+            };
+        });
 
         return this.service.parseOrdenesFromBuffers(filesData, {
             plantaId,

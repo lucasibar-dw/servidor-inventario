@@ -4,12 +4,8 @@ import {
     Post,
     Body,
     UseGuards,
-    UseInterceptors,
-    UploadedFile,
     BadRequestException,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
-import { memoryStorage } from 'multer';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
 import { Sectors } from '../../../../infrastructure/auth/decorators/sectors.decorator';
@@ -37,28 +33,10 @@ export class CalibracionDatosController {
     }
 
     @Post('csv-control-gestion/previsualizar')
-    @UseInterceptors(
-        FileInterceptor('file', {
-            storage: memoryStorage(),
-            limits: { fileSize: 60 * 1024 * 1024 },
-            fileFilter: (_req, file, cb) => {
-                if (
-                    file.originalname.toLowerCase().endsWith('.csv') ||
-                    file.mimetype === 'text/csv' ||
-                    file.mimetype === 'application/vnd.ms-excel'
-                ) {
-                    cb(null, true);
-                } else {
-                    cb(new BadRequestException('Solo se permiten archivos .csv de Control de Gestión.'), false);
-                }
-            },
-        }),
-    )
-    async previsualizarCsv(@UploadedFile() file: Express.Multer.File) {
-        if (!file?.buffer) {
-            throw new BadRequestException('Debés subir el archivo CONTROL DE GESTION - CARGA.csv.');
-        }
-        return this.service.previsualizarCsvControlGestion(file.buffer);
+    async previsualizarCsv() {
+        throw new BadRequestException(
+            'El procesamiento de CSV completo en servidor fue deshabilitado para proteger la memoria. Usá /articulos/calibracion/csv-control-gestion/previsualizar-resumen desde el navegador.',
+        );
     }
 
     @Post('csv-control-gestion/previsualizar-resumen')

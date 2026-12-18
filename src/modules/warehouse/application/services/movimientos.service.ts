@@ -162,7 +162,9 @@ export class MovimientosService {
         if (filters.tipo) qb = qb.andWhere('m.tipo = :tipo', { tipo: filters.tipo });
         if (filters.desde) qb = qb.andWhere('m.fecha >= :desde', { desde: filters.desde });
         if (filters.hasta) qb = qb.andWhere('m.fecha <= :hasta', { hasta: filters.hasta });
-        if (filters.limit) qb = qb.limit(filters.limit);
+
+        const effectiveLimit = Math.min(5000, Math.max(1, Number(filters.limit) || 1500));
+        qb = qb.take(effectiveLimit);
 
         return qb.getMany();
     }

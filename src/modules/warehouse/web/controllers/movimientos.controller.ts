@@ -18,8 +18,18 @@ export class MovimientosController {
         @Query('tipo') tipo?: TipoMovimiento,
         @Query('desde') desde?: string,
         @Query('hasta') hasta?: string,
+        @Query('limit') limit?: string,
     ) {
-        return this.movimientosService.findAll({ depositoId, itemId, lotNumber, tipo, desde, hasta });
+        const parsedLimit = limit ? Number(limit) : undefined;
+        return this.movimientosService.findAll({
+            depositoId,
+            itemId,
+            lotNumber,
+            tipo,
+            desde,
+            hasta,
+            limit: Number.isFinite(parsedLimit) && parsedLimit! > 0 ? parsedLimit : undefined,
+        });
     }
 
     @Post(':id/cancel')

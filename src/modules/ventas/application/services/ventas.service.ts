@@ -440,9 +440,15 @@ export class VentasService {
      */
     async importarDesdeConsolidado(fileBuffer?: Buffer, customFilePath?: string) {
         let wb: xlsx.WorkBook;
+        const readOpts: xlsx.ParsingOptions = {
+            cellFormula: false,
+            cellHTML: false,
+            cellStyles: false,
+            sheetStubs: false,
+        };
 
         if (fileBuffer) {
-            wb = xlsx.read(fileBuffer, { type: 'buffer', cellFormula: false });
+            wb = xlsx.read(fileBuffer, { ...readOpts, type: 'buffer' });
         } else {
             const defaultPath = 'c:\\Users\\Admin\\Desktop\\TODO\\Consolidado Pedidos DW (2).xlsx';
             const targetPath = customFilePath || defaultPath;
@@ -450,11 +456,28 @@ export class VentasService {
             if (!fs.existsSync(targetPath)) {
                 throw new NotFoundException(`No se encontró el archivo de pedidos en: ${targetPath}`);
             }
-            wb = xlsx.readFile(targetPath, { cellFormula: false });
+            wb = xlsx.readFile(targetPath, readOpts);
         }
         const sheetName = wb.SheetNames.includes('Consolidado') ? 'Consolidado' : wb.SheetNames[0];
         const sheet = wb.Sheets[sheetName];
         const rows: any[] = xlsx.utils.sheet_to_json(sheet);
+        // Liberar referencias del workbook antes de operar contra la BD
+        wb.Sheets = {};
+        wb.SheetNames = [];
+
+        return this.importarDesdeFilas(rows);
+    }
+
+    /**
+     * Importa filas ya parseadas (idealmente desde el navegador en lotes JSON para no cargar XLSX en el servidor)
+     */
+    async importarDesdeFilas(rows: Record<string, any>[]) {
+        if (!Array.isArray(rows) || rows.length === 0) {
+            throw new BadRequestException('No se recibieron filas para importar.');
+        }
+        if (rows.length > 5000) {
+            throw new BadRequestException('El lote supera el máximo permitido de 5000 filas por solicitud. Enviá en lotes más pequeños.');
+        }
 
         let importados = 0;
         let actualizados = 0;
@@ -643,7 +666,11 @@ export class VentasService {
 
         qb.orderBy('m.fecha', 'DESC');
 
+        const page = Math.max(1, Number(filtros.page) || 1);
+        const limit = Math.min(200, Math.max(1, Number(filtros.limit) || 50));
+        qb.skip((page - 1) * limit).take(limit);
+
         const [movimientos, total] = await qb.getManyAndCount();
-        return { movimientos, total };
+        return { movimientos, total, page, limit };
     }
 }

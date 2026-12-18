@@ -18,8 +18,9 @@ export class RemitosEntradaController {
     constructor(private readonly service: RemitoEntradaService) { }
 
     @Get()
-    findAll() {
-        return this.service.findAll();
+    findAll(@Query('limit') limit?: string) {
+        const parsedLimit = limit ? Number(limit) : undefined;
+        return this.service.findAll(Number.isFinite(parsedLimit) && parsedLimit! > 0 ? parsedLimit : undefined);
     }
 
     @Get(':id/impact')

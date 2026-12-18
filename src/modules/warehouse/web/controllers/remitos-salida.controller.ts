@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Delete, Body, Param, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../../infrastructure/auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../infrastructure/auth/guards/roles.guard';
 import { Roles } from '../../../../infrastructure/auth/decorators/roles.decorator';
@@ -13,8 +13,9 @@ export class RemitosSalidaController {
     constructor(private readonly service: RemitoSalidaService) { }
 
     @Get()
-    findAll() {
-        return this.service.findAll();
+    findAll(@Query('limit') limit?: string) {
+        const parsedLimit = limit ? Number(limit) : undefined;
+        return this.service.findAll(Number.isFinite(parsedLimit) && parsedLimit! > 0 ? parsedLimit : undefined);
     }
 
     @Get(':id')

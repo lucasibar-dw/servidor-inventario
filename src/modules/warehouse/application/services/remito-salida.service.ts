@@ -67,7 +67,8 @@ export class RemitoSalidaService {
         private readonly dataSource: DataSource,
     ) { }
 
-    async findAll(): Promise<any[]> {
+    async findAll(limit?: number): Promise<any[]> {
+        const take = Math.min(1000, Math.max(1, Number(limit) || 300));
         return this.docRepo.find({
             where: { tipo: TipoDocumento.REMITO_SALIDA },
             relations: [
@@ -75,6 +76,7 @@ export class RemitoSalidaService {
                 'lines.item.supplier', 'lines.batch', 'lines.batch.supplier', 'lines.posicion', 'lines.posicion.depot',
             ],
             order: { fecha: 'DESC', createdAt: 'DESC', lines: { createdAt: 'DESC' } },
+            take,
         });
     }
 

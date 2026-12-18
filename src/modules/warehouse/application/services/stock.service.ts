@@ -296,7 +296,7 @@ export class StockService {
     }
 
     async exportStock(filters: any, user?: any): Promise<Buffer> {
-        const data = await this.findAll({ ...filters, limit: undefined, includeRemitoInfo: true }, user);
+        const data = await this.findAll({ ...filters, limit: 20000, includeRemitoInfo: true }, user);
 
         const rows = data.map(entry => ({
             'Código': entry.batch?.item?.codigoInterno || '',

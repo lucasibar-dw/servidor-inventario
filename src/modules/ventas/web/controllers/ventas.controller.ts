@@ -89,13 +89,24 @@ export class VentasController {
     @UseInterceptors(
         FileInterceptor('file', {
             storage: memoryStorage(),
-            limits: { fileSize: 40 * 1024 * 1024 },
+            limits: { fileSize: 8 * 1024 * 1024 },
         }),
     )
     async importarExcel(
         @UploadedFile() file?: Express.Multer.File,
     ) {
-        return this.ventasService.importarDesdeConsolidado(file?.buffer);
+        const buffer = file?.buffer;
+        if (file) (file as any).buffer = null;
+        return this.ventasService.importarDesdeConsolidado(buffer);
+    }
+
+    @Post('importar-filas')
+    @Roles('ADMIN', 'SUPERVISOR')
+    @Sectors('VENTAS', 'PRODUCCION')
+    async importarFilas(
+        @Body() body: { filas?: Record<string, any>[] },
+    ) {
+        return this.ventasService.importarDesdeFilas(body?.filas || []);
     }
 
     @Get('articulos-sin-estructura')

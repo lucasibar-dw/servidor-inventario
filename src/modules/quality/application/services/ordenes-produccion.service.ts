@@ -660,8 +660,19 @@ export class OrdenesProduccionService implements OnModuleInit {
         `);
         if (!rows || rows.length === 0) return null;
         const row = rows[0];
-        if (row.datos_completos && Array.isArray(row.datos_completos.maquinas) && row.datos_completos.maquinas.length > 0) {
-            const rawMaquinas: ParsedMachineEntry[] = row.datos_completos.maquinas.map((m: any) => ({
+        const saved: ProduccionParseResult | null = row.datos_completos || null;
+        const savedPlantaId = saved?.contextoPlanta?.plantaId || null;
+        const savedSector = (saved?.contextoPlanta?.sector || 'TEJEDURIA').toUpperCase();
+        const reqSector = (sector || '').trim().toUpperCase();
+
+        const needsRecalc =
+            !saved ||
+            !Array.isArray(saved.articulos) ||
+            (plantaId && plantaId !== savedPlantaId) ||
+            (reqSector && reqSector !== savedSector);
+
+        if (needsRecalc && saved && Array.isArray(saved.maquinas) && saved.maquinas.length > 0) {
+            const rawMaquinas: ParsedMachineEntry[] = saved.maquinas.map((m: any) => ({
                 machine: m.machine,
                 articleRaw: m.articleRaw,
                 descRaw: m.descRaw,
@@ -679,10 +690,10 @@ export class OrdenesProduccionService implements OnModuleInit {
                 skipTimestampBump: true,
             });
         }
-        const result: ProduccionParseResult = row.datos_completos;
-        result.planillaId = row.id;
-        result.creadoEn = row.creado_en;
-        return result;
+        if (!saved) return null;
+        saved.planillaId = row.id;
+        saved.creadoEn = row.creado_en;
+        return saved;
     }
 
     async listarPlanillas(): Promise<any[]> {
@@ -703,8 +714,19 @@ export class OrdenesProduccionService implements OnModuleInit {
         );
         if (!rows || rows.length === 0) return null;
         const row = rows[0];
-        if (row.datos_completos && Array.isArray(row.datos_completos.maquinas) && row.datos_completos.maquinas.length > 0) {
-            const rawMaquinas: ParsedMachineEntry[] = row.datos_completos.maquinas.map((m: any) => ({
+        const saved: ProduccionParseResult | null = row.datos_completos || null;
+        const savedPlantaId = saved?.contextoPlanta?.plantaId || null;
+        const savedSector = (saved?.contextoPlanta?.sector || 'TEJEDURIA').toUpperCase();
+        const reqSector = (sector || '').trim().toUpperCase();
+
+        const needsRecalc =
+            !saved ||
+            !Array.isArray(saved.articulos) ||
+            (plantaId && plantaId !== savedPlantaId) ||
+            (reqSector && reqSector !== savedSector);
+
+        if (needsRecalc && saved && Array.isArray(saved.maquinas) && saved.maquinas.length > 0) {
+            const rawMaquinas: ParsedMachineEntry[] = saved.maquinas.map((m: any) => ({
                 machine: m.machine,
                 articleRaw: m.articleRaw,
                 descRaw: m.descRaw,
@@ -722,10 +744,10 @@ export class OrdenesProduccionService implements OnModuleInit {
                 skipTimestampBump: true,
             });
         }
-        const result: ProduccionParseResult = row.datos_completos;
-        result.planillaId = row.id;
-        result.creadoEn = row.creado_en;
-        return result;
+        if (!saved) return null;
+        saved.planillaId = row.id;
+        saved.creadoEn = row.creado_en;
+        return saved;
     }
 
     async limpiarPlanillas(): Promise<{ deleted: boolean; message: string }> {
@@ -916,6 +938,9 @@ export class OrdenesProduccionService implements OnModuleInit {
                 });
             } catch (err: any) {
                 this.logger.error(`Error procesando archivo ${file.originalname}: ${err.message}`, err.stack);
+            } finally {
+                // Liberar referencia al Buffer apenas se extrae el texto de este PDF
+                file.buffer = Buffer.alloc(0);
             }
         }
 
@@ -1147,7 +1172,9 @@ export class OrdenesProduccionService implements OnModuleInit {
             this.dataSource.query(`
                 SELECT "machineId", "changeTypes", "startTime", "endTime"
                 FROM machine_changes
-                WHERE "endTime" IS NOT NULL AND "endTime" > "startTime"
+                WHERE "endTime" IS NOT NULL
+                  AND "endTime" > "startTime"
+                  AND "startTime" >= NOW() - INTERVAL '180 days'
             `),
             this.itemRepo.find({ relations: ['category', 'supplier'] }),
             this.dataSource.query(`
@@ -3465,23 +3492,32 @@ export class OrdenesProduccionService implements OnModuleInit {
      */
     private async extractPdfEntries(buffer: Buffer, filename: string): Promise<ParsedMachineEntry[]> {
         const parser = new PDFParse({ data: buffer });
-        await parser.load();
-        const numPages = parser.doc.numPages;
+        try {
+            await parser.load();
+            const numPages = parser.doc.numPages;
 
-        const match = filename.match(/(\d{2}-\d{2})\s+(\d+)\s+([MN])\.pdf/i);
-        const fileDate = match ? match[1] : '';
-        const fileArea = match ? match[2] : '';
-        const fileShift = match ? match[3].toUpperCase() : '';
+            const match = filename.match(/(\d{2}-\d{2})\s+(\d+)\s+([MN])\.pdf/i);
+            const fileDate = match ? match[1] : '';
+            const fileArea = match ? match[2] : '';
+            const fileShift = match ? match[3].toUpperCase() : '';
 
-        const machineEntries: ParsedMachineEntry[] = [];
+            const machineEntries: ParsedMachineEntry[] = [];
 
-        for (let p = 1; p <= numPages; p++) {
-            const page = await parser.doc.getPage(p);
-            const viewport = page.getViewport({ scale: 1.0 });
-            const pageHeight = viewport.height;
-            const textContent = await page.getTextContent();
+            for (let p = 1; p <= numPages; p++) {
+                const page = await parser.doc.getPage(p);
+                let pageHeight = 0;
+                let textContent: any;
+                try {
+                    const viewport = page.getViewport({ scale: 1.0 });
+                    pageHeight = viewport.height;
+                    textContent = await page.getTextContent();
+                } finally {
+                    if (typeof page?.cleanup === 'function') {
+                        page.cleanup();
+                    }
+                }
 
-            const items: { text: string; x: number; y: number; fs: number }[] = [];
+                const items: { text: string; x: number; y: number; fs: number }[] = [];
             for (const it of textContent.items) {
                 const str = (it.str || '').trim();
                 if (str) {
@@ -3624,7 +3660,14 @@ export class OrdenesProduccionService implements OnModuleInit {
             }
         }
 
-        return machineEntries;
+            return machineEntries;
+        } finally {
+            if (typeof parser?.destroy === 'function') {
+                await parser.destroy().catch(() => undefined);
+            } else if (typeof parser?.doc?.destroy === 'function') {
+                await parser.doc.destroy().catch(() => undefined);
+            }
+        }
     }
 
     private cleanArtCode(rawArt: string): { code: string; talle: string } {
